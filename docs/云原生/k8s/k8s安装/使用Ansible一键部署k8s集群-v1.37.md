@@ -162,6 +162,13 @@ nerdctl_version: "2.4.1"      # nerdctl 版本（Docker 兼容 CLI，可选安�
 pod_cidr: 10.244.0.0/16       # Pod 网段（flannel 默认，须与 kube-flannel.yml 的 Network 一致）
 service_cidr: 10.96.0.0/12    # Service 网段（官方默认）
 
+# ---------- kube-proxy（按官方功能成熟度自动选择）----------
+# v1.29 nftables Alpha；v1.31 Beta 且官方称其为更佳模式；v1.33 GA。
+# v1.29~v1.30 自动使用稳定的 iptables。
+# 仅支持 iptables / nftables；手动覆盖时，离线收集同步设置 KUBE_PROXY_MODE。
+kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
+kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
+
 # ---------- 镜像仓库（国内网络可替换）----------
 image_registry: registry.k8s.io
 # 国内拉取失败时可换成：
@@ -233,6 +240,8 @@ cat > plays/01-prepare.yml <<'EOF'
           - k8s_minor is defined
           - pod_cidr is defined
           - service_cidr is defined
+          - kube_proxy_mode in ['iptables', 'nftables']
+          - kubeadm_config_api_version in ['v1beta3', 'v1beta4']
         fail_msg: "group_vars/all.yml 中的变量未正确配置，请检查后再执行"
 
     - name: 检查内存不低于 2GB（官方要求）
@@ -361,6 +370,15 @@ cat > plays/01-prepare.yml <<'EOF'
       changed_when: false
       failed_when: ip_forward.stdout.strip() != '1'
 
+    - name: nftables 模式校验 Linux 内核 >= 5.13（官方要求，所有节点）
+      ansible.builtin.assert:
+        that: ansible_facts['kernel'] is version('5.13', '>=')
+        fail_msg: >-
+          {{ inventory_hostname }} 内核 {{ ansible_facts['kernel'] }} 低于 5.13，不能直接使用
+          kube-proxy nftables 模式。请升级内核；或在 group_vars 和离线收集工具中同时改用
+          iptables（KUBE_PROXY_MODE=iptables），不要在不满足前提时强行使用 nftables。
+      when: kube_proxy_mode == 'nftables'
+
     # ---------- 1.6 防火墙（实验环境关闭；生产环境请按官方端口表精确放行）----------
     - name: 关闭 firewalld（仅 RedHat 系，未启用则跳过）
       ansible.builtin.shell: |
@@ -451,7 +469,7 @@ cat > plays/02-containerd.yml <<'EOF'
     - name: 从主节点拉取下载产物到控制机（作为分发中转）
       ansible.builtin.fetch:
         src: "{{ download_dir }}/{{ item }}"
-        dest: "{{ playbook_dir }}/.k8s-pkgs/"
+        dest: "{{ playbook_dir }}/k8s-pkgs/"
         flat: true
       loop:
         - "containerd-{{ containerd_version }}-linux-{{ go_arch }}.tar.gz"
@@ -466,7 +484,7 @@ cat > plays/02-containerd.yml <<'EOF'
 
     - name: 将下载产物分发到所有节点（内网拷贝，含主节点自身）
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/{{ item }}"
+        src: "{{ playbook_dir }}/k8s-pkgs/{{ item }}"
         dest: "{{ download_dir }}/{{ item }}"
         mode: "0644"
       loop:
@@ -626,7 +644,7 @@ EOF
 watch -n 2 ls -lh /tmp/k8s-install/
 ```
 
-全部安装包加起来约 170MB（其中 nerdctl-full 约 110MB），下载失败的常见原因是国内访问 GitHub 不稳——自动重试仍失败的话，手动下载放到**主节点的 `download_dir`**（默认 `/tmp/k8s-install`），文件名必须与 playbook 中 `dest` 完全一致（正式名、不带 `.part`），重跑时 `creates` 检测到存在会跳过下载；或放到**控制机的 `k8s-ansible/.k8s-pkgs/` 目录**再跑 playbook，分发任务直接用现成文件。  
+全部安装包加起来约 170MB（其中 nerdctl-full 约 110MB），下载失败的常见原因是国内访问 GitHub 不稳——自动重试仍失败的话，手动下载放到**主节点的 `download_dir`**（默认 `/tmp/k8s-install`），文件名必须与 playbook 中 `dest` 完全一致（正式名、不带 `.part`），重跑时 `creates` 检测到存在会跳过下载；或放到**控制机的 `k8s-ansible/k8s-pkgs/` 目录**再跑 playbook，分发任务直接用现成文件。
 :::
 
 ### 3.6 plays/03-k8s-packages.yml
@@ -652,7 +670,7 @@ apt-cache madison kubeadm
 2. **控制机中转** → **分发到所有节点**；
 3. **各节点 `dnf localinstall` 本地安装**：已装同版本自动跳过（幂等），失败自动重试，安装前先 `rpm --import` 导入仓库公钥通过 gpg 校验。
 
-两个附带说明：`kubernetes-cni` rpm 会接管 `/opt/cni/bin`（与 3.5 节手动解压的 CNI 是同一路径，以 rpm 版本为准，flannel 均兼容）；`download_dir/rpms/` 与控制机 `.k8s-pkgs/rpms/` 会保留安装包缓存，重跑时直接复用。
+两个附带说明：`kubernetes-cni` rpm 会接管 `/opt/cni/bin`（与 3.5 节手动解压的 CNI 是同一路径，以 rpm 版本为准，flannel 均兼容）；`download_dir/rpms/` 与控制机 `k8s-pkgs/rpms/` 会保留安装包缓存，重跑时直接复用。
 
 :::caution dnf download 报 No package 的真正原因：仓库的 exclude
 官方推荐的 repo 配置里有 `exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni`（防止 yum upgrade 误升级三件套）。这一行会把这些包从**一切查询和下载中排除**，三种命令的豁免方式各不相同：
@@ -681,6 +699,12 @@ cat > plays/03-k8s-packages.yml <<'EOF'
   any_errors_fatal: true
   become: true
   tasks:
+    - name: 联网模式安装 kube-proxy 模式对应的用户态工具（离线模式由本地包统一安装）
+      ansible.builtin.package:
+        name: "{{ {'iptables': 'iptables', 'nftables': 'nftables'}[kube_proxy_mode] }}"
+        state: present
+      when: not (offline_mode | default(false) | bool)
+
     # ==================== RedHat 系（Rocky / CentOS / RHEL）====================
     - name: 配置 pkgs.k8s.io yum 仓库（RedHat 系）
       ansible.builtin.copy:
@@ -777,10 +801,10 @@ cat > plays/03-k8s-packages.yml <<'EOF'
       run_once: true
       when: ansible_facts['os_family'] == 'RedHat'
 
-    - name: 中转 rpm 到控制机（.k8s-pkgs/rpms/）
+    - name: 中转 rpm 到控制机（k8s-pkgs/rpms/）
       ansible.builtin.fetch:
         src: "{{ item.path }}"
-        dest: "{{ playbook_dir }}/.k8s-pkgs/rpms/"
+        dest: "{{ playbook_dir }}/k8s-pkgs/rpms/"
         flat: true
       loop: "{{ rpm_files.files }}"
       loop_control:
@@ -791,7 +815,7 @@ cat > plays/03-k8s-packages.yml <<'EOF'
 
     - name: 分发 rpm 到所有节点
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/rpms/{{ item.path | basename }}"
+        src: "{{ playbook_dir }}/k8s-pkgs/rpms/{{ item.path | basename }}"
         dest: "{{ download_dir }}/rpms/"
         mode: "0644"
       loop: "{{ rpm_files.files }}"
@@ -890,6 +914,19 @@ cat > plays/03-k8s-packages.yml <<'EOF'
       changed_when: false
 
     # ==================== 通用验证 ====================
+    - name: nftables 模式读取 nft 用户态版本（所有节点）
+      ansible.builtin.command: nft --version
+      register: nft_version
+      changed_when: false
+      when: kube_proxy_mode == 'nftables'
+
+    - name: nftables 模式校验 nft >= 1.0.1（官方要求）
+      ansible.builtin.assert:
+        that:
+          - (nft_version.stdout | regex_replace('^nftables v', '') | regex_replace('[^0-9.].*$', '')) is version('1.0.1', '>=')
+        fail_msg: "{{ inventory_hostname }} 的 nft 版本不满足 >= 1.0.1：{{ nft_version.stdout | default('未安装') }}"
+      when: kube_proxy_mode == 'nftables'
+
     - name: 验证 kubeadm 版本与目标版本一致（不一致直接失败退出）
       ansible.builtin.command: kubeadm version -o short
       register: kubeadm_ver
@@ -965,18 +1002,44 @@ cat > plays/04-master-init.yml <<'EOF'
       changed_when: image_pull.stderr is not search('up to date')
       when: not k8s_initialized.stat.exists
 
-    # ---------- 4.2 初始化控制平面 ----------
-    - name: 初始化控制平面（kubeadm init，advertise-address 取自 inventory）
+    # ---------- 4.2 初始化控制平面（显式指定 kube-proxy 模式，避免升级时默认模式漂移）----------
+    - name: 生成 kubeadm init 多文档配置（Init + Cluster + KubeProxyConfiguration）
+      ansible.builtin.copy:
+        dest: "{{ download_dir }}/kubeadm-init.yaml"
+        mode: "0600"
+        content: |
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: {{ hostvars[inventory_hostname].ansible_host }}
+          nodeRegistration:
+            criSocket: unix:///run/containerd/containerd.sock
+          ---
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: ClusterConfiguration
+          kubernetesVersion: {{ k8s_version }}
+          imageRepository: {{ image_registry }}
+          networking:
+            podSubnet: {{ pod_cidr }}
+            serviceSubnet: {{ service_cidr }}
+          ---
+          apiVersion: kubeproxy.config.k8s.io/v1alpha1
+          kind: KubeProxyConfiguration
+          mode: {{ kube_proxy_mode }}
+      when: not k8s_initialized.stat.exists
+
+    - name: 初始化控制平面（kubeadm init --config，自动应用 kube_proxy_mode）
       ansible.builtin.command:
         argv:
           - kubeadm
           - init
-          - --apiserver-advertise-address={{ hostvars[inventory_hostname].ansible_host }}
-          - --image-repository={{ image_registry }}
-          - --kubernetes-version={{ k8s_version }}
-          - --pod-network-cidr={{ pod_cidr }}
-          - --service-cidr={{ service_cidr }}
+          - --config={{ download_dir }}/kubeadm-init.yaml
       when: not k8s_initialized.stat.exists
+
+    - name: 校验 kube-proxy 实际模式与自动策略一致
+      ansible.builtin.shell: |
+        kubectl -n kube-system get configmap kube-proxy -o yaml | grep -E '^[[:space:]]+mode: {{ kube_proxy_mode }}$'
+      changed_when: false
 
     # ---------- 4.3 配置 kubectl（为 root 用户）----------
     - name: 创建 kubectl 配置目录
@@ -1026,7 +1089,7 @@ cat > plays/04-master-init.yml <<'EOF'
     # ---------- 4.4 安装 Pod 网络插件 flannel ----------
     - name: 分发 kube-flannel.yml 到主节点（已在步骤 2 统一下载，见 3.5 节 2.1）
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/kube-flannel.yml"
+        src: "{{ playbook_dir }}/k8s-pkgs/kube-flannel.yml"
         dest: "{{ download_dir }}/kube-flannel.yml"
         mode: "0644"
 
@@ -1260,6 +1323,13 @@ nerdctl_version: "2.4.1"      # nerdctl 版本（Docker 兼容 CLI，可选安�
 pod_cidr: 10.244.0.0/16       # Pod 网段（flannel 默认，须与 kube-flannel.yml 的 Network 一致）
 service_cidr: 10.96.0.0/12    # Service 网段（官方默认）
 
+# ---------- kube-proxy（按官方功能成熟度自动选择）----------
+# v1.29 nftables Alpha；v1.31 Beta 且官方称其为更佳模式；v1.33 GA。
+# v1.29~v1.30 自动使用稳定的 iptables。
+# 仅支持 iptables / nftables；手动覆盖时，离线收集同步设置 KUBE_PROXY_MODE。
+kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
+kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
+
 # ---------- 镜像仓库（国内网络可替换）----------
 image_registry: registry.k8s.io
 # 国内拉取失败时可换成：
@@ -1323,6 +1393,8 @@ cat > plays/01-prepare.yml <<'EOF'
           - k8s_minor is defined
           - pod_cidr is defined
           - service_cidr is defined
+          - kube_proxy_mode in ['iptables', 'nftables']
+          - kubeadm_config_api_version in ['v1beta3', 'v1beta4']
         fail_msg: "group_vars/all.yml 中的变量未正确配置，请检查后再执行"
 
     - name: 检查内存不低于 2GB（官方要求）
@@ -1451,6 +1523,15 @@ cat > plays/01-prepare.yml <<'EOF'
       changed_when: false
       failed_when: ip_forward.stdout.strip() != '1'
 
+    - name: nftables 模式校验 Linux 内核 >= 5.13（官方要求，所有节点）
+      ansible.builtin.assert:
+        that: ansible_facts['kernel'] is version('5.13', '>=')
+        fail_msg: >-
+          {{ inventory_hostname }} 内核 {{ ansible_facts['kernel'] }} 低于 5.13，不能直接使用
+          kube-proxy nftables 模式。请升级内核；或在 group_vars 和离线收集工具中同时改用
+          iptables（KUBE_PROXY_MODE=iptables），不要在不满足前提时强行使用 nftables。
+      when: kube_proxy_mode == 'nftables'
+
     # ---------- 1.6 防火墙（实验环境关闭；生产环境请按官方端口表精确放行）----------
     - name: 关闭 firewalld（仅 RedHat 系，未启用则跳过）
       ansible.builtin.shell: |
@@ -1532,7 +1613,7 @@ cat > plays/02-containerd.yml <<'EOF'
     - name: 从主节点拉取下载产物到控制机（作为分发中转）
       ansible.builtin.fetch:
         src: "{{ download_dir }}/{{ item }}"
-        dest: "{{ playbook_dir }}/.k8s-pkgs/"
+        dest: "{{ playbook_dir }}/k8s-pkgs/"
         flat: true
       loop:
         - "containerd-{{ containerd_version }}-linux-{{ go_arch }}.tar.gz"
@@ -1547,7 +1628,7 @@ cat > plays/02-containerd.yml <<'EOF'
 
     - name: 将下载产物分发到所有节点（内网拷贝，含主节点自身）
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/{{ item }}"
+        src: "{{ playbook_dir }}/k8s-pkgs/{{ item }}"
         dest: "{{ download_dir }}/{{ item }}"
         mode: "0644"
       loop:
@@ -1707,6 +1788,12 @@ cat > plays/03-k8s-packages.yml <<'EOF'
   any_errors_fatal: true
   become: true
   tasks:
+    - name: 联网模式安装 kube-proxy 模式对应的用户态工具（离线模式由本地包统一安装）
+      ansible.builtin.package:
+        name: "{{ {'iptables': 'iptables', 'nftables': 'nftables'}[kube_proxy_mode] }}"
+        state: present
+      when: not (offline_mode | default(false) | bool)
+
     # ==================== RedHat 系（Rocky / CentOS / RHEL）====================
     - name: 配置 pkgs.k8s.io yum 仓库（RedHat 系）
       ansible.builtin.copy:
@@ -1803,10 +1890,10 @@ cat > plays/03-k8s-packages.yml <<'EOF'
       run_once: true
       when: ansible_facts['os_family'] == 'RedHat'
 
-    - name: 中转 rpm 到控制机（.k8s-pkgs/rpms/）
+    - name: 中转 rpm 到控制机（k8s-pkgs/rpms/）
       ansible.builtin.fetch:
         src: "{{ item.path }}"
-        dest: "{{ playbook_dir }}/.k8s-pkgs/rpms/"
+        dest: "{{ playbook_dir }}/k8s-pkgs/rpms/"
         flat: true
       loop: "{{ rpm_files.files }}"
       loop_control:
@@ -1817,7 +1904,7 @@ cat > plays/03-k8s-packages.yml <<'EOF'
 
     - name: 分发 rpm 到所有节点
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/rpms/{{ item.path | basename }}"
+        src: "{{ playbook_dir }}/k8s-pkgs/rpms/{{ item.path | basename }}"
         dest: "{{ download_dir }}/rpms/"
         mode: "0644"
       loop: "{{ rpm_files.files }}"
@@ -1916,6 +2003,19 @@ cat > plays/03-k8s-packages.yml <<'EOF'
       changed_when: false
 
     # ==================== 通用验证 ====================
+    - name: nftables 模式读取 nft 用户态版本（所有节点）
+      ansible.builtin.command: nft --version
+      register: nft_version
+      changed_when: false
+      when: kube_proxy_mode == 'nftables'
+
+    - name: nftables 模式校验 nft >= 1.0.1（官方要求）
+      ansible.builtin.assert:
+        that:
+          - (nft_version.stdout | regex_replace('^nftables v', '') | regex_replace('[^0-9.].*$', '')) is version('1.0.1', '>=')
+        fail_msg: "{{ inventory_hostname }} 的 nft 版本不满足 >= 1.0.1：{{ nft_version.stdout | default('未安装') }}"
+      when: kube_proxy_mode == 'nftables'
+
     - name: 验证 kubeadm 版本与目标版本一致（不一致直接失败退出）
       ansible.builtin.command: kubeadm version -o short
       register: kubeadm_ver
@@ -1987,18 +2087,44 @@ cat > plays/04-master-init.yml <<'EOF'
       changed_when: image_pull.stderr is not search('up to date')
       when: not k8s_initialized.stat.exists
 
-    # ---------- 4.2 初始化控制平面 ----------
-    - name: 初始化控制平面（kubeadm init，advertise-address 取自 inventory）
+    # ---------- 4.2 初始化控制平面（显式指定 kube-proxy 模式，避免升级时默认模式漂移）----------
+    - name: 生成 kubeadm init 多文档配置（Init + Cluster + KubeProxyConfiguration）
+      ansible.builtin.copy:
+        dest: "{{ download_dir }}/kubeadm-init.yaml"
+        mode: "0600"
+        content: |
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: {{ hostvars[inventory_hostname].ansible_host }}
+          nodeRegistration:
+            criSocket: unix:///run/containerd/containerd.sock
+          ---
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: ClusterConfiguration
+          kubernetesVersion: {{ k8s_version }}
+          imageRepository: {{ image_registry }}
+          networking:
+            podSubnet: {{ pod_cidr }}
+            serviceSubnet: {{ service_cidr }}
+          ---
+          apiVersion: kubeproxy.config.k8s.io/v1alpha1
+          kind: KubeProxyConfiguration
+          mode: {{ kube_proxy_mode }}
+      when: not k8s_initialized.stat.exists
+
+    - name: 初始化控制平面（kubeadm init --config，自动应用 kube_proxy_mode）
       ansible.builtin.command:
         argv:
           - kubeadm
           - init
-          - --apiserver-advertise-address={{ hostvars[inventory_hostname].ansible_host }}
-          - --image-repository={{ image_registry }}
-          - --kubernetes-version={{ k8s_version }}
-          - --pod-network-cidr={{ pod_cidr }}
-          - --service-cidr={{ service_cidr }}
+          - --config={{ download_dir }}/kubeadm-init.yaml
       when: not k8s_initialized.stat.exists
+
+    - name: 校验 kube-proxy 实际模式与自动策略一致
+      ansible.builtin.shell: |
+        kubectl -n kube-system get configmap kube-proxy -o yaml | grep -E '^[[:space:]]+mode: {{ kube_proxy_mode }}$'
+      changed_when: false
 
     # ---------- 4.3 配置 kubectl（为 root 用户）----------
     - name: 创建 kubectl 配置目录
@@ -2048,7 +2174,7 @@ cat > plays/04-master-init.yml <<'EOF'
     # ---------- 4.4 安装 Pod 网络插件 flannel ----------
     - name: 分发 kube-flannel.yml 到主节点（已在步骤 2 统一下载，见 3.5 节 2.1）
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/kube-flannel.yml"
+        src: "{{ playbook_dir }}/k8s-pkgs/kube-flannel.yml"
         dest: "{{ download_dir }}/kube-flannel.yml"
         mode: "0644"
 

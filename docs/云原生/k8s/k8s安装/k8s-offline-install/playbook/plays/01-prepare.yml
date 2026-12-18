@@ -1,0 +1,217 @@
+# ============================================================
+# 步骤 1：前置准备（所有节点）—— 对应手工笔记第 1 节
+# 官方文档：https://kubernetes.io/zh-cn/docs/setup/production-environment/tools/kubeadm/install-kubeadm/
+# 主机名、hosts、swap、SELinux/AppArmor、时间同步、内核模块、sysctl、防火墙
+# ============================================================
+- name: 步骤 1 | 前置准备（所有节点）
+  hosts: k8s_cluster
+  any_errors_fatal: true    # 任何一个节点失败，立即中止整个部署
+  become: true
+  tasks:
+    - name: 校验操作系统类型（仅支持 RedHat 系与 Debian 系，fail fast）
+      ansible.builtin.assert:
+        that: ansible_facts['os_family'] in ['RedHat', 'Debian']
+        success_msg: "OS 检测通过：{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}（{{ ansible_facts['os_family'] }} 系）"
+        fail_msg: >-
+          不支持的操作系统：{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}。
+          本 playbook 仅支持 RedHat 系（Rocky/CentOS/RHEL）与 Debian 系（Ubuntu/Debian）；
+          后续的包管理、SELinux/AppArmor、防火墙、chrony 等分支都依赖 os_family 判断。
+
+    - name: 检查全局变量是否已正确配置（fail fast）
+      ansible.builtin.assert:
+        that:
+          - k8s_version is defined
+          - k8s_minor is defined
+          - pod_cidr is defined
+          - service_cidr is defined
+          - kube_proxy_mode in ['iptables', 'nftables']
+          - kubeadm_config_api_version in ['v1beta3', 'v1beta4']
+        fail_msg: "group_vars/all.yml 中的变量未正确配置，请检查后再执行"
+
+    - name: 检查内存不低于 2GB（官方要求）
+      ansible.builtin.assert:
+        that: ansible_memtotal_mb >= 1900
+        fail_msg: "内存不足 2GB，不满足官方最低要求"
+
+    - name: 控制平面节点 CPU 至少 2 核（官方要求）
+      ansible.builtin.assert:
+        that: ansible_facts['processor_vcpus'] >= 2
+        fail_msg: "控制平面节点 CPU 不足 2 核，不满足官方最低要求"
+      when: inventory_hostname in groups['k8s_master']
+
+    # ---------- 1.1 主机名与 hosts 解析 ----------
+    - name: 设置主机名（与 inventory 中定义一致，幂等）
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: 配置 hosts 解析（IP 取自 inventory，换环境只改 inventory.ini）
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED - k8s cluster"
+        block: |
+          {% for h in groups['k8s_cluster'] %}
+          {{ hostvars[h].ansible_host }} {{ h }}
+          {% endfor %}
+
+    # ---------- 1.2 关闭 swap ----------
+    - name: 关闭 swap 并注释 /etc/fstab 中的 swap 行（官方要求，幂等）
+      ansible.builtin.shell: |
+        swapoff -a
+        if grep -qE '^\s*[^#].*\sswap\s' /etc/fstab; then
+          sed -ri 's/.*swap.*/#&/' /etc/fstab
+          echo changed
+        fi
+      register: swap_off
+      changed_when: "'changed' in swap_off.stdout"
+
+    - name: 验证 swap 已关闭（总量应为 0，否则失败退出）
+      ansible.builtin.shell: free -m | awk '/Swap/{print $2}'
+      register: swap_check
+      changed_when: false
+      failed_when: swap_check.stdout.strip() != '0'
+
+    # ---------- 1.3 安全模块（RedHat 设 SELinux permissive；Ubuntu 用 AppArmor 无需操作）----------
+    - name: 将 SELinux 设置为 permissive 模式（仅 RedHat 系，官方要求）
+      ansible.builtin.shell: |
+        if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = "Enforcing" ]; then
+          setenforce 0
+          echo changed
+        fi
+      register: selinux_off
+      changed_when: "'changed' in selinux_off.stdout"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: 持久化 SELinux permissive（仅 RedHat 系）
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: '^SELINUX='
+        line: 'SELINUX=permissive'
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    # ---------- 1.3a 离线 | 提前分发并安装全部本地系统包（offline_mode）----------
+    # 离线包的 rpms/debs 已含 chrony、bash-completion、iptables/nftables 及全部依赖；
+    # 03 号 play 的三件套本地安装任务会幂等跳过已安装版本，互不冲突
+    - name: 离线 | 分发 RPM 到所有节点（RedHat/麒麟）
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/rpms/"
+        dest: "{{ download_dir }}/rpms/"
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 离线 | RedHat/麒麟从本地 RPM 安装（禁止联网）
+      ansible.builtin.shell: |
+        set -o pipefail
+        rpm --import "{{ download_dir }}/rpms/repomd.xml.key"
+        dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 离线 | 分发 DEB 到所有节点（Ubuntu/Debian）
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/debs/"
+        dest: "{{ download_dir }}/debs/"
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
+
+    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载）
+      ansible.builtin.shell: |
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download \
+          --no-install-recommends {{ download_dir }}/debs/*.deb
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
+
+    # ---------- 1.4 时间同步 ----------
+    - name: 安装 chrony（联网模式；离线模式由本地包统一安装）
+      ansible.builtin.package:
+        name: chrony
+        state: present
+      when: not (offline_mode | bool)
+
+    - name: 配置 NTP 服务器（RedHat 系，配置文件 /etc/chrony.conf）
+      ansible.builtin.replace:
+        path: /etc/chrony.conf
+        regexp: '^(pool|server)\s+\S+'
+        replace: 'pool {{ ntp_server }} iburst'
+      when: ansible_facts['os_family'] == 'RedHat'
+      notify: 重启 chrony
+
+    - name: 配置 NTP 服务器（Ubuntu，配置文件 /etc/chrony/chrony.conf）
+      ansible.builtin.replace:
+        path: /etc/chrony/chrony.conf
+        regexp: '^(pool|server)\s+\S+'
+        replace: 'pool {{ ntp_server }} iburst'
+      when: ansible_facts['os_family'] == 'Debian'
+      notify: 重启 chrony
+
+    - name: 启动 chrony 并设置开机自启（服务名：RedHat 为 chronyd，Ubuntu 为 chrony）
+      ansible.builtin.service:
+        name: "{{ 'chronyd' if ansible_facts['os_family'] == 'RedHat' else 'chrony' }}"
+        state: started
+        enabled: true
+
+    # ---------- 1.5 内核模块与 sysctl（Ubuntu 与 RedHat 系命令完全相同）----------
+    - name: 加载 overlay、br_netfilter 模块并持久化（官方 + flannel 要求）
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        mode: "0644"
+        content: |
+          overlay
+          br_netfilter
+
+    - name: 立即加载内核模块（幂等）
+      ansible.builtin.shell: modprobe overlay && modprobe br_netfilter
+      changed_when: false
+
+    - name: 配置 sysctl 参数（官方要求，重启后保持不变）
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/k8s.conf
+        mode: "0644"
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward                 = 1
+
+    - name: 应用 sysctl 参数（幂等）
+      ansible.builtin.command: sysctl --system
+      changed_when: false
+
+    - name: 验证 br_netfilter 已加载（flannel 依赖，缺失直接失败退出）
+      ansible.builtin.command: lsmod
+      register: lsmod_out
+      changed_when: false
+      failed_when: "'br_netfilter' not in lsmod_out.stdout"
+
+    - name: 验证 IPv4 转发已开启（缺失直接失败退出）
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: ip_forward
+      changed_when: false
+      failed_when: ip_forward.stdout.strip() != '1'
+
+    - name: nftables 模式校验 Linux 内核 >= 5.13（官方要求，所有节点）
+      ansible.builtin.assert:
+        that: ansible_facts['kernel'] is version('5.13', '>=')
+        fail_msg: >-
+          {{ inventory_hostname }} 内核 {{ ansible_facts['kernel'] }} 低于 5.13，不能直接使用
+          kube-proxy nftables 模式。请升级内核；或在 group_vars 和离线收集工具中同时改用
+          iptables（KUBE_PROXY_MODE=iptables），不要在不满足前提时强行使用 nftables。
+      when: kube_proxy_mode == 'nftables'
+
+    # ---------- 1.6 防火墙（实验环境关闭；生产环境请按官方端口表精确放行）----------
+    - name: 关闭 firewalld（仅 RedHat 系，未启用则跳过）
+      ansible.builtin.shell: |
+        if systemctl list-unit-files firewalld.service 2>/dev/null | grep -q firewalld \
+           && systemctl is-active firewalld >/dev/null 2>&1; then
+          systemctl disable --now firewalld
+        fi
+      when: ansible_facts['os_family'] == 'RedHat'
+      changed_when: false
+
+    - name: 关闭 ufw（仅 Ubuntu，未启用则跳过）
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+          ufw disable
+        fi
+      when: ansible_facts['os_family'] == 'Debian'
+      changed_when: false
+
+  handlers:
+    - name: 重启 chrony
+      ansible.builtin.service:
+        name: "{{ 'chronyd' if ansible_facts['os_family'] == 'RedHat' else 'chrony' }}"
+        state: restarted

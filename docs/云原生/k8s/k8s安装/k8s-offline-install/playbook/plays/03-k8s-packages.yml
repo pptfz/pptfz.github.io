@@ -1,0 +1,273 @@
+# ============================================================
+# 步骤 3：安装 kubeadm、kubelet、kubectl（所有节点）—— 对应手工笔记第 3 节
+# 官方文档：https://kubernetes.io/zh-cn/docs/setup/production-environment/tools/kubeadm/install-kubeadm/
+# 自动识别操作系统：RedHat 系走 yum 分支，Debian/Ubuntu 走 apt 分支
+# ============================================================
+- name: 步骤 3 | 安装 kubeadm、kubelet、kubectl（所有节点）
+  hosts: k8s_cluster
+  any_errors_fatal: true
+  become: true
+  tasks:
+    - name: 联网模式安装 kube-proxy 模式对应的用户态工具（离线模式由本地包统一安装）
+      ansible.builtin.package:
+        name: "{{ {'iptables': 'iptables', 'nftables': 'nftables'}[kube_proxy_mode] }}"
+        state: present
+      when: not (offline_mode | bool)
+
+    # ==================== RedHat 系（Rocky / CentOS / RHEL）====================
+    - name: 配置 pkgs.k8s.io yum 仓库（RedHat 系）
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/kubernetes.repo
+        mode: "0644"
+        content: |
+          [kubernetes]
+          name=Kubernetes
+          baseurl=https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/rpm/repodata/repomd.xml.key
+          exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 查询仓库中 kubelet 可用版本（RedHat 系，先查后装）
+      # yum 是 Rocky10 上 dnf 的别名命令，CentOS 7 也兼容
+      ansible.builtin.command: yum --showduplicates list kubelet --disableexcludes=kubernetes
+      register: kubelet_rpm_versions
+      changed_when: false
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 校验目标版本在仓库中存在（RedHat 系，不存在立即中止并列出可用版本）
+      # 包名不带 v：k8s_version=v1.37.1 时实际要装的 rpm 版本号是 1.37.1
+      ansible.builtin.assert:
+        that:
+          - kubelet_rpm_versions.stdout is search((k8s_version | replace('v', '')) ~ '-')
+        fail_msg: >-
+          目标版本 {{ k8s_version }}（rpm 版本号 {{ k8s_version | replace('v', '') }}）不在仓库中！
+          请修改 group_vars 的 k8s_version 为下列可用版本之一：{{ kubelet_rpm_versions.stdout_lines }}
+        success_msg: "已确认仓库中存在目标版本 {{ k8s_version }}，开始安装"
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 主节点统一下载三件套及依赖 rpm（一处下载全部分发，失败自动重试）
+      # kubelet ~110MB / kubectl ~100MB，node 各自从 pkgs.k8s.io 拉大包容易失败
+      # （Cannot download, all mirrors were already tried），改为只在 master 下载一次
+      # kubernetes-cni、cri-tools 是 kubeadm 的 rpm 依赖，一并下好，node 安装时完全离线
+      # 注意 1：仓库配置里 exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+      #   会把这些包从一切查询/下载中排除，dnf download 必须加 --disableexcludes=kubernetes，
+      #   否则报 No package ... / Exiting due to strict setting（dnf install 有模块级
+      #   disable_excludes 参数，dnf download 只能用命令行选项）
+      # 注意 2：dnf download 的 spec 解析比 install 严格，用完整 version-release 最稳
+      # 注意 3：dnf download 不加 --arch 时默认下载【全部架构】的 rpm
+      #   （aarch64/ppc64le/s390x/x86_64 全拉），--resolve 在本机解析其他架构依赖时
+      #   必报 does not have a compatible architecture；必须限定 本机架构 + noarch
+      ansible.builtin.shell: |
+        set -o pipefail
+        RPMS_DIR="{{ download_dir }}/rpms"
+        mkdir -p "$RPMS_DIR"
+        if ls "$RPMS_DIR"/kubelet-{{ k8s_version | replace('v', '') }}-*.rpm >/dev/null 2>&1; then
+          echo "kubelet rpm 已存在，跳过下载"
+          exit 0
+        fi
+        PKG_VER=$(yum --showduplicates list kubelet --disableexcludes=kubernetes \
+          | awk '/^kubelet\./ {print $2}' \
+          | grep -F "{{ k8s_version | replace('v', '') }}-" | head -1)
+        if [ -z "$PKG_VER" ]; then
+          echo "仓库中未找到 kubelet {{ k8s_version | replace('v', '') }} 对应的 rpm" >&2
+          exit 1
+        fi
+        echo "解析到完整版本: kubelet-${PKG_VER}（架构 $(uname -m)）"
+        dnf -y download --disableexcludes=kubernetes --resolve \
+          --arch=$(uname -m),noarch --destdir "$RPMS_DIR" \
+          "kubelet-${PKG_VER}" "kubeadm-${PKG_VER}" "kubectl-${PKG_VER}" \
+          kubernetes-cni cri-tools
+      register: rpm_download
+      retries: 3
+      delay: 5
+      until: rpm_download is succeeded
+      delegate_to: "{{ groups['k8s_master'][0] }}"
+      run_once: true
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 列出主节点已下载的全部 rpm
+      ansible.builtin.find:
+        paths: "{{ download_dir }}/rpms"
+        patterns: "*.rpm"
+      register: rpm_files
+      delegate_to: "{{ groups['k8s_master'][0] }}"
+      run_once: true
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 校验三件套及依赖 rpm 均已下载（缺文件立即中止）
+      ansible.builtin.assert:
+        that:
+          - rpm_files.files | selectattr('path', 'search', 'kubelet-' ~ (k8s_version | replace('v', ''))) | list | length > 0
+          - rpm_files.files | selectattr('path', 'search', 'kubeadm-') | list | length > 0
+          - rpm_files.files | selectattr('path', 'search', 'kubectl-') | list | length > 0
+          - rpm_files.files | selectattr('path', 'search', 'kubernetes-cni-') | list | length > 0
+          - rpm_files.files | selectattr('path', 'search', 'cri-tools-') | list | length > 0
+        fail_msg: "rpm 下载不完整，当前只有：{{ rpm_files.files | map(attribute='path') | map('basename') | list }}"
+        success_msg: "共 {{ rpm_files.files | length }} 个 rpm 已就绪，开始分发"
+      delegate_to: "{{ groups['k8s_master'][0] }}"
+      run_once: true
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 中转 rpm 到控制机（k8s-pkgs/rpms/）
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ deploy_root }}/k8s-pkgs/rpms/"
+        flat: true
+      loop: "{{ rpm_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      delegate_to: "{{ groups['k8s_master'][0] }}"
+      run_once: true
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 分发 rpm 到所有节点（联网模式按清单逐个）
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/rpms/{{ item.path | basename }}"
+        dest: "{{ download_dir }}/rpms/"
+        mode: "0644"
+      loop: "{{ rpm_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
+
+    - name: 离线 | 整目录分发 rpm 到所有节点
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/rpms/"
+        dest: "{{ download_dir }}/rpms/"
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 本地安装三件套及依赖（所有节点，已装自动跳过，失败自动重试）
+      # 先 rpm --import 导入仓库公钥，localinstall 本地 rpm 时才能通过 gpg 校验；
+      # disable_excludes 用于绕过仓库里 exclude=kubelet kubeadm kubectl 的限制；
+      # 幂等：rpm -q 查到三件套同版本已装则直接跳过，重跑不会重复安装
+      ansible.builtin.shell: |
+        if rpm -q kubelet-{{ k8s_version | replace('v', '') }} >/dev/null 2>&1 \
+           && rpm -q kubeadm-{{ k8s_version | replace('v', '') }} >/dev/null 2>&1 \
+           && rpm -q kubectl-{{ k8s_version | replace('v', '') }} >/dev/null 2>&1; then
+          echo "已安装，跳过"
+          exit 0
+        fi
+        # 离线优先：本地有收集好的 key 用本地，联网回退 pkgs.k8s.io 在线 key
+        KEY_SRC="{{ download_dir }}/rpms/repomd.xml.key"
+        if [ -f "$KEY_SRC" ]; then
+          rpm --import "$KEY_SRC"
+        else
+          rpm --import https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/rpm/repodata/repomd.xml.key
+        fi
+        dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
+      register: rpm_install
+      retries: 3
+      delay: 5
+      until: rpm_install is succeeded
+      changed_when: "'已安装，跳过' not in rpm_install.stdout"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    # ==================== Debian 系（Ubuntu）====================
+    - name: 安装依赖并更新缓存（Ubuntu）
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gpg
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+
+    - name: 导入 pkgs.k8s.io 仓库公钥（Ubuntu，幂等：已存在则跳过）
+      ansible.builtin.shell: |
+        mkdir -p -m 755 /etc/apt/keyrings
+        if [ ! -f /etc/apt/keyrings/kubernetes-apt-keyring.gpg ]; then
+          curl -fsSL https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+        fi
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+      changed_when: false
+
+    - name: 配置 pkgs.k8s.io apt 仓库（Ubuntu）
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/deb/ /
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+      register: apt_repo
+
+    - name: 更新 apt 缓存（仓库配置发生变更时）
+      ansible.builtin.apt:
+        update_cache: true
+      when: ansible_facts['os_family'] == 'Debian' and apt_repo is changed and not (offline_mode | bool)
+
+    - name: 查询仓库中 kubelet 可用版本（Ubuntu，先查后装）
+      ansible.builtin.command: apt-cache madison kubelet
+      register: kubelet_deb_versions
+      changed_when: false
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+
+    - name: 校验目标版本在仓库中存在（Ubuntu，不存在立即中止并列出可用版本）
+      ansible.builtin.assert:
+        that:
+          - k8s_deb_pkg_version in kubelet_deb_versions.stdout
+        fail_msg: >-
+          目标版本 {{ k8s_deb_pkg_version }} 不在 apt 仓库中！
+          请修改 group_vars 的 k8s_deb_pkg_version 为下列可用版本之一：{{ kubelet_deb_versions.stdout_lines }}
+        success_msg: "已确认仓库中存在目标版本 {{ k8s_deb_pkg_version }}，开始安装"
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+
+    - name: 安装三件套指定版本（Ubuntu，版本变量 k8s_deb_pkg_version，不带 v 前缀，失败自动重试）
+      ansible.builtin.apt:
+        name:
+          - "kubelet={{ k8s_deb_pkg_version }}"
+          - "kubeadm={{ k8s_deb_pkg_version }}"
+          - "kubectl={{ k8s_deb_pkg_version }}"
+        state: present
+      register: apt_install
+      retries: 3
+      delay: 5
+      until: apt_install is succeeded
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
+
+    - name: 锁定三件套版本防止 apt upgrade 自动升级（Ubuntu 官方命令 apt-mark hold）
+      ansible.builtin.command: apt-mark hold kubelet kubeadm kubectl
+      when: ansible_facts['os_family'] == 'Debian'
+      changed_when: false
+
+    # ==================== 通用验证 ====================
+    - name: nftables 模式读取 nft 用户态版本（所有节点）
+      ansible.builtin.command: nft --version
+      register: nft_version
+      changed_when: false
+      when: kube_proxy_mode == 'nftables'
+
+    - name: nftables 模式校验 nft >= 1.0.1（官方要求）
+      ansible.builtin.assert:
+        that:
+          - (nft_version.stdout | regex_replace('^nftables v', '') | regex_replace('[^0-9.].*$', '')) is version('1.0.1', '>=')
+        fail_msg: "{{ inventory_hostname }} 的 nft 版本不满足 >= 1.0.1：{{ nft_version.stdout | default('未安装') }}"
+      when: kube_proxy_mode == 'nftables'
+
+    - name: 验证 kubeadm 版本与目标版本一致（不一致直接失败退出）
+      ansible.builtin.command: kubeadm version -o short
+      register: kubeadm_ver
+      changed_when: false
+      failed_when: k8s_version not in kubeadm_ver.stdout
+
+    - name: 验证 kubelet、kubectl 版本一致
+      ansible.builtin.command: "{{ ver_cmd }}"
+      loop:
+        - kubelet --version
+        - kubectl version --client
+      loop_control:
+        loop_var: ver_cmd
+      register: ver_check
+      changed_when: false
+      failed_when: k8s_version not in ver_check.stdout
+
+    # 官方说明：kubelet 在 kubeadm init/join 之前每隔几秒重启一次（crashloop）是正常现象，
+    # 因此这里只设置开机自启，不强制要求服务处于 running 状态
+    - name: 设置 kubelet 开机自启（init 前处于 crashloop 属正常现象，官方说明）
+      ansible.builtin.systemd:
+        name: kubelet
+        enabled: true

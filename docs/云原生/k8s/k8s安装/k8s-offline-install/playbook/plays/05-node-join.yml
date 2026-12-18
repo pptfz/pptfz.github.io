@@ -1,0 +1,89 @@
+# ============================================================
+# 步骤 5：添加 node 节点 + 最终验证 —— 对应手工笔记第 5 节
+# 官方文档：https://kubernetes.io/zh-cn/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/
+# 幂等设计：检测 /etc/kubernetes/kubelet.conf，已加入则跳过
+# join 命令每次在 master 上现场生成（kubeadm token create），不存在 token 过期问题
+# serial: 1 —— 逐台加入，一台失败立即停止，避免批量出问题
+# ============================================================
+- name: 步骤 5 | 添加 node 节点
+  hosts: k8s_nodes
+  serial: 1
+  any_errors_fatal: true
+  become: true
+  tasks:
+    - name: 检查是否已加入集群（幂等：已加入则跳过 join）
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: joined
+
+    # ---------- 离线 | node 节点导入所需镜像（offline_mode，join 前必须就位）----------
+    - name: 离线 | 分发 node 镜像 tar
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/images-node/"
+        dest: "{{ download_dir }}/images/"
+      when: offline_mode | bool and not joined.stat.exists
+
+    - name: 离线 | 列出 node 镜像 tar 文件
+      ansible.builtin.find:
+        paths: "{{ download_dir }}/images"
+        patterns: "*.tar"
+      register: offline_node_image_tars
+      when: offline_mode | bool and not joined.stat.exists
+
+    - name: 离线 | 导入 node 镜像到 k8s.io 命名空间（必须 -n k8s.io）
+      # 绝对路径：ansible 非登录 shell 的 PATH 不含 /usr/local/bin（04 play 同坑）
+      ansible.builtin.command: /usr/local/bin/ctr -n k8s.io images import "{{ item.path }}"
+      loop: "{{ offline_node_image_tars.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: offline_mode | bool and not joined.stat.exists
+
+    - name: 在 master 上现场生成 join 命令（含新 token，见官方 kubeadm token 文档）
+      ansible.builtin.command: kubeadm token create --print-join-command
+      delegate_to: "{{ groups['k8s_master'][0] }}"
+      register: join_command
+      changed_when: false
+      when: not joined.stat.exists
+
+    - name: 加入集群（join 失败立即中止）
+      ansible.builtin.command: "{{ join_command.stdout }}"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+      when: not joined.stat.exists
+
+    - name: 确认 kubelet 服务运行
+      ansible.builtin.systemd:
+        name: kubelet
+        state: started
+
+# ============================================================
+# 最终验证：等待所有节点 Ready（node 加入后 flannel DaemonSet
+# 会自动在其上运行，需要 1~2 分钟，因此用轮询等待）
+# ============================================================
+- name: 最终验证 | 等待所有节点 Ready
+  hosts: k8s_master
+  any_errors_fatal: true
+  become: true
+  tasks:
+    - name: 轮询等待所有节点 Ready（每 10 秒一次，超时即失败退出）
+      ansible.builtin.command: kubectl get nodes --no-headers
+      register: node_status
+      until:
+        - node_status.stdout_lines | length == groups['k8s_cluster'] | length
+        - "'NotReady' not in node_status.stdout"
+      retries: "{{ node_ready_retries }}"
+      delay: 10
+      changed_when: false
+
+    - name: 显示集群节点状态
+      ansible.builtin.command: kubectl get nodes -o wide
+      register: nodes_out
+      changed_when: false
+
+    - name: 输出集群节点状态
+      ansible.builtin.debug:
+        var: nodes_out.stdout_lines
+
+    - name: 部署完成提示
+      ansible.builtin.debug:
+        msg: "集群部署完成：{{ groups['k8s_cluster'] | length }} 个节点全部 Ready，可开始使用 kubectl 部署应用"

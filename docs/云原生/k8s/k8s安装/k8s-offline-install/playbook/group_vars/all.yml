@@ -1,0 +1,47 @@
+# ============================================================
+# Kubernetes 集群安装全局变量 —— 离线部署版
+# 与离线包内 offline-packages.yaml 逐项对应；deploy.sh 会自动核对以下字段：
+#   k8s_version / k8s_minor / pause_version / containerd_version /
+#   runc_version / cni_plugins_version / nerdctl_version /
+#   kube_proxy_mode / kubeadm_config_api_version / offline_mode
+# 重新收集离线包后，按新包内 offline-packages.yaml 更新版本号
+# ============================================================
+
+# ---------- 部署模式 ----------
+offline_mode: true           # true = 离线部署：跳过全部公网下载/镜像拉取，改用部署根目录 k8s-pkgs/ 本地资源
+                             # 联网环境装集群改回 false，行为与原 playbook 完全一致
+# 部署根目录（site.yml 所在目录 = k8s-pkgs/ 的上一级）。
+# 注意：play 内的 {{ playbook_dir }} 指向 plays/ 子目录，不能直接用于资源定位；
+# 资源路径统一用 {{ deploy_root }} 拼接（normpath 归一化 /..，不要求路径存在，
+# playbook 放在哪个目录就从哪个目录推导，不依赖任何绝对路径）。
+deploy_root: "{{ (playbook_dir ~ '/..') | normpath }}"
+
+# ---------- 版本变量（与本次离线包一致，示例为 v1.38.0 / calico）----------
+k8s_version: v1.38.0 # Kubernetes 版本（带 v 前缀）；包名不带 v（playbook 中用 replace 过滤器处理）
+k8s_minor: 1.38 # 小版本
+containerd_version: 2.4.1 # containerd 版本
+runc_version: 1.5.2 # runc 版本
+cni_plugins_version: v1.9.1 # CNI 插件版本
+nerdctl_version: 2.4.1 # nerdctl 版本（nerdctl-full 完整包）
+pause_version: 3.10.2 # pause 沙箱镜像版本（精确 tag，与 kubeadm 预拉清单一致）
+
+# ---------- 网络插件（离线包按收集时的选择分发，calico 清单在 k8s-pkgs/）----------
+cni_plugin: calico           # calico 或 flannel（与收集离线包时的选择一致）
+calico_version: v3.33.1      # calico 版本
+pod_cidr: 10.244.0.0/16      # Pod 网段（calico 默认 192.168.0.0/16，flannel 默认 10.244.0.0/16；
+                             # 两边必须与插件清单内 Network/ipPools 配置一致，不一致 play 会校验失败）
+service_cidr: 10.96.0.0/12   # Service 网段（官方默认）
+
+# ---------- kube-proxy（与离线包收集策略一致，勿随意改）----------
+kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
+kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
+
+# ---------- 镜像仓库（离线模式仅用于 crictl 校验显示，实际镜像来自本地导入）----------
+image_registry: registry.k8s.io
+pause_image: "registry.k8s.io/pause:{{ pause_version }}"
+
+# ---------- 其他 ----------
+ntp_server: ntp.aliyun.com       # 时间同步服务器（离线环境可换内网 NTP 或保留配置不生效）
+download_dir: /tmp/k8s-install   # 节点上的安装包中转目录（重复执行时已存在的自动跳过）
+flannel_wait_timeout: 600s       # 等待 CoreDNS 就绪的超时时间
+node_ready_retries: 30           # 等待所有节点 Ready 的重试次数（每次间隔 10 秒）

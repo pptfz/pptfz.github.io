@@ -1,0 +1,218 @@
+# ============================================================
+# 步骤 4：初始化 master 节点（仅 k8s-master01）—— 对应手工笔记第 4 节
+# 官方文档：https://kubernetes.io/zh-cn/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/
+# 幂等设计：检测 /etc/kubernetes/admin.conf，已初始化则跳过（不会重复 init）
+# ============================================================
+- name: 步骤 4 | 初始化 master 节点
+  hosts: k8s_master
+  any_errors_fatal: true
+  become: true
+  tasks:
+    - name: 检查是否已初始化（幂等：已初始化则跳过 kubeadm init）
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: k8s_initialized
+
+    # ---------- 4.1 预拉取控制平面镜像 ----------
+    - name: 获取控制平面镜像清单（按 image_registry 与 k8s_version 生成）
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - config
+          - images
+          - list
+          - --image-repository={{ image_registry }}
+          - --kubernetes-version={{ k8s_version }}
+      register: cp_image_list
+      changed_when: false
+      when: not k8s_initialized.stat.exists and not (offline_mode | bool)
+
+    - name: 逐个预拉取控制平面镜像（每个镜像独立进度与重试；国内网络请先在 group_vars 替换 image_registry）
+      # 不用 kubeadm config images pull 一条命令拉全部：ansible 不实时刷新输出，
+      # 执行时看起来像卡死；改为逐镜像 crictl pull——每个镜像独立任务行、
+      # crictl 自带 layer 下载进度条，失败只重拉当前这一个镜像，不从头来
+      ansible.builtin.shell: |
+        crictl --runtime-endpoint=unix:///run/containerd/containerd.sock pull {{ item }}
+      loop: "{{ cp_image_list.stdout_lines }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      register: image_pull
+      retries: 3
+      delay: 5
+      until: image_pull is succeeded
+      changed_when: image_pull.stderr is not search('up to date')
+      when: not k8s_initialized.stat.exists and not (offline_mode | bool)
+
+    # ---------- 4.1 离线 | 分发并导入 master 镜像（offline_mode）----------
+    - name: 离线 | 分发镜像 tar 到主节点
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/images-master/"
+        dest: "{{ download_dir }}/images/"
+      when: offline_mode | bool and not k8s_initialized.stat.exists
+
+    - name: 离线 | 列出镜像 tar 文件
+      ansible.builtin.find:
+        paths: "{{ download_dir }}/images"
+        patterns: "*.tar"
+      register: offline_image_tars
+      when: offline_mode | bool and not k8s_initialized.stat.exists
+
+    - name: 离线 | 导入镜像到 containerd k8s.io 命名空间
+      # 必须 -n k8s.io：kubelet/crictl 只查这个命名空间，
+      # 不带 -n 会导到 default 命名空间，看着成功、Pod 拉不到
+      # 绝对路径：ansible 非登录 shell 的 PATH 不含 /usr/local/bin（02 play 同坑已备注）
+      ansible.builtin.command: /usr/local/bin/ctr -n k8s.io images import "{{ item.path }}"
+      loop: "{{ offline_image_tars.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: offline_mode | bool and not k8s_initialized.stat.exists
+
+    # ---------- 4.2 初始化控制平面（显式指定 kube-proxy 模式，避免升级时默认模式漂移）----------
+    - name: 生成 kubeadm init 多文档配置（Init + Cluster + KubeProxyConfiguration）
+      ansible.builtin.copy:
+        dest: "{{ download_dir }}/kubeadm-init.yaml"
+        mode: "0600"
+        content: |
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: {{ hostvars[inventory_hostname].ansible_host }}
+          nodeRegistration:
+            criSocket: unix:///run/containerd/containerd.sock
+          ---
+          apiVersion: kubeadm.k8s.io/{{ kubeadm_config_api_version }}
+          kind: ClusterConfiguration
+          kubernetesVersion: {{ k8s_version }}
+          imageRepository: {{ image_registry }}
+          networking:
+            podSubnet: {{ pod_cidr }}
+            serviceSubnet: {{ service_cidr }}
+          ---
+          apiVersion: kubeproxy.config.k8s.io/v1alpha1
+          kind: KubeProxyConfiguration
+          mode: {{ kube_proxy_mode }}
+      when: not k8s_initialized.stat.exists
+
+    - name: 初始化控制平面（kubeadm init --config，自动应用 kube_proxy_mode）
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - init
+          - --config={{ download_dir }}/kubeadm-init.yaml
+      when: not k8s_initialized.stat.exists
+
+    - name: 校验 kube-proxy 实际模式与自动策略一致
+      ansible.builtin.shell: |
+        kubectl -n kube-system get configmap kube-proxy -o yaml | grep -E '^[[:space:]]+mode: {{ kube_proxy_mode }}$'
+      changed_when: false
+
+    # ---------- 4.3 配置 kubectl（为 root 用户）----------
+    - name: 创建 kubectl 配置目录
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        mode: "0700"
+
+    - name: 配置 kubectl 凭证（幂等：已存在则跳过）
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: true
+        mode: "0600"
+        force: false
+
+    # ---------- 4.3.1 kubectl 便捷配置（官方 Quick Reference 推荐写法）----------
+    - name: 安装 bash-completion（联网模式；离线模式由本地包统一安装）
+      # package 模块自动按系统选择 yum/apt，RedHat 与 Debian 通用
+      ansible.builtin.package:
+        name: bash-completion
+        state: present
+      when: not (offline_mode | bool)
+
+    - name: 配置 kubectl 补全与 k 别名（写入 /root/.bashrc，幂等：标记块存在则跳过）
+      # 官方 Quick Reference（kubectl 快速参考）写法：
+      #   source <(kubectl completion bash)  +  alias k=kubectl  +  complete 绑定
+      # blockinfile 用标记块包裹，重复执行不会重复写入
+      ansible.builtin.blockinfile:
+        path: /root/.bashrc
+        create: true
+        mode: "0644"
+        marker: "# {mark} ANSIBLE MANAGED: kubectl 补全与别名"
+        block: |
+          # kubectl 自动补全（Kubernetes 官方 Quick Reference）
+          source <(kubectl completion bash)
+          # k 别名 + 补全绑定（官方 Quick Reference）
+          alias k=kubectl
+          complete -o default -F __start_kubectl k
+          # 常用衍生别名（社区惯例，kube-system 命名空间快捷操作）
+          alias ksys='kubectl -n kube-system'
+          complete -o default -F __start_kubectl ksys
+
+    - name: kubectl 便捷配置完成提示（重新登录或 source /root/.bashrc 后生效）
+      ansible.builtin.debug:
+        msg: "已配置 kubectl 补全与 k/ksys 别名，重新登录 shell 或执行 source /root/.bashrc 生效"
+
+    # ---------- 4.4 安装 Pod 网络插件 flannel ----------
+    - name: 分发网络插件清单到主节点（k8s-pkgs 内，按 cni_plugin）
+      ansible.builtin.copy:
+        src: "{{ deploy_root }}/k8s-pkgs/{{ 'calico.yaml' if cni_plugin == 'calico' else 'kube-flannel.yml' }}"
+        dest: "{{ download_dir }}/{{ 'calico.yaml' if cni_plugin == 'calico' else 'kube-flannel.yml' }}"
+        mode: "0644"
+
+    - name: 校验 calico ipPools 网段与 POD_CIDR 一致（calico，不一致直接失败退出）
+      ansible.builtin.command: grep -A 2 'cidr' {{ download_dir }}/calico.yaml
+      register: cni_conf
+      changed_when: false
+      failed_when: pod_cidr not in cni_conf.stdout
+      when: cni_plugin == 'calico'
+
+    - name: 校验 flannel Network 网段与 POD_CIDR 一致（flannel，不一致直接失败退出）
+      ansible.builtin.command: grep -A 4 'net-conf.json' {{ download_dir }}/kube-flannel.yml
+      register: flannel_conf
+      changed_when: false
+      failed_when: pod_cidr not in flannel_conf.stdout
+      when: cni_plugin == 'flannel'
+
+    - name: 安装网络插件（kubectl apply，幂等）
+      ansible.builtin.command: kubectl apply -f {{ download_dir }}/{{ 'calico.yaml' if cni_plugin == 'calico' else 'kube-flannel.yml' }}
+      register: cni_apply
+      changed_when: "'created' in cni_apply.stdout"
+      failed_when: cni_apply.rc != 0
+
+    - name: 等待 calico 就绪（init 后 addon Pod 创建有延迟，轮询等待）
+      ansible.builtin.shell: |
+        kubectl -n kube-system rollout status ds/calico-node --timeout={{ flannel_wait_timeout }}
+      register: calico_wait
+      changed_when: false
+      when: cni_plugin == 'calico' and not k8s_initialized.stat.exists
+
+    # ---------- 4.5 验证控制平面 ----------
+    - name: 等待 CoreDNS 就绪（轮询：init 完成后 addon Pod 创建有延迟，kubectl wait 对不存在的 Pod 会立即报错）
+      # 不用 kubectl wait：CoreDNS Pod 尚未创建时它直接报 no matching resources found（不等待）。
+      # 轮询 10 分钟：每 5 秒查一次 kube-dns Pod 状态，全部 Running 才通过；
+      # 超时则输出 kube-system 全部 Pod 状态和节点状态，方便定位（多为 flannel 未就绪或镜像未拉完）
+      ansible.builtin.shell: |
+        for i in $(seq 1 120); do
+          STATUS=$(kubectl get pods -l k8s-app=kube-dns -n kube-system --no-headers 2>/dev/null | awk '{print $3}' | sort -u)
+          if [ "$STATUS" = "Running" ]; then
+            echo "CoreDNS 已就绪（第 $i 次检查）"
+            exit 0
+          fi
+          sleep 5
+        done
+        echo "===== 等待超时，诊断信息如下 =====" >&2
+        echo "--- kube-system Pod 状态 ---" >&2
+        kubectl get pods -n kube-system -o wide >&2
+        echo "--- 节点状态 ---" >&2
+        kubectl get nodes -o wide >&2
+        exit 1
+      changed_when: false
+
+    - name: 显示控制平面 Pod 状态
+      ansible.builtin.command: kubectl get pods -A
+      register: pods_status
+      changed_when: false
+
+    - name: 输出控制平面 Pod 状态
+      ansible.builtin.debug:
+        var: pods_status.stdout_lines

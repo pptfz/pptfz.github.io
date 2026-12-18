@@ -8,7 +8,7 @@
 >
 > 1. **装某个 k8s 版本，怎么确定需要哪些镜像**（第 2 节，通用方法）
 > 2. **怎么提前下载**，包括不同机器架构（第 4、5 节）
-> 3. **ansible playbook 要改哪几处**才能离线跑（第 6 节，共 4 个联网点）
+> 3. **ansible playbook 要改哪几处**才能离线跑（第 6 节，含镜像、安装包及系统包联网点）
 
 ## 1. 离线安装的整体思路
 
@@ -16,23 +16,29 @@ k8s 安装过程中会联网的东西只有两类：
 
 | 类别 | 内容 | 原来在哪联网 | 离线做法 |
 | ---- | ---- | ---------- | ------- |
-| 安装包 | containerd/runc/CNI/nerdctl 二进制、kubelet 三件套 rpm、flannel 的 kube-flannel.yml | GitHub、pkgs.k8s.io | 联网机下载好，放控制机 `.k8s-pkgs/`，playbook 改为纯内网 copy 分发 |
+| 安装包 | 节点的 containerd/runc/CNI/nerdctl、kubelet 三件套、iptables/nftables、插件 YAML；控制机的 Ansible/Python 包 | GitHub、pkgs.k8s.io、系统软件源 | 联网机下载好，放控制机 `k8s-pkgs/`；节点包由 playbook 分发，Ansible 包只在控制机本地安装 |
 | 容器镜像 | 控制平面 7 个 + flannel 2 个（见 3.1 节） | registry.k8s.io、ghcr.io | 联网机 `ctr pull` 后 `ctr export` 成 tar，playbook 改为 `ctr -n k8s.io images import` 导入 |
 
 流程：
 
 ```
-联网收集机（任意能上网的机器）
-   │  bash collect-offline.sh（第 5 节脚本）
+联网收集机（安装 Go + Docker）
+   │  go run k8s-offline-install.go（第 5.1 节）
    ▼
-k8s-offline-v1.37.1-linux-amd64/     ← 按架构命名的资源目录
-   ├── pkgs/            二进制安装包 6 个
-   ├── rpms/            三件套 rpm 5 个 + gpg key
-   ├── images-master/   master 需要的镜像 tar 9 个
-   └── images-node/     node 需要的镜像 tar 4 个
-   │  scp / U 盘拷贝到控制机
+output/ 统一产物目录
+   ├── archives/                         ← 按版本、系统和架构分目录保存压缩包及 SHA256
+   │     └── k8s-offline-packages-<系统>-<K8s版本>-linux-<架构>/
+   │           ├── k8s-offline-packages-<系统>-<K8s版本>-linux-<架构>.tar.gz（及 .sha256）
+   │           │     └── containerd/runc/CNI/nerdctl + 插件 YAML + 节点 rpms/debs + 控制机 ansible-rpms/ansible-debs
+   │           ├── k8s-accelerated-images-linux-<架构>.tar.gz（及 .sha256）
+   │           │     └── images-master/ + images-node/
+   │           └── k8s-offline-bundle-<去v版本>-<系统>-<架构>.tar.gz（及 .sha256，两个单包齐全时）
+   ├── manifests/                        ← MD、TSV 和状态 YAML
+   ├── images/                           ← 镜像解压目录
+   └── packages/                         ← 安装包解压目录
+   │  scp / U 盘拷贝到控制机，解压到同一资源目录
    ▼
-控制机 k8s-ansible/.k8s-pkgs/        ← playbook 同目录
+控制机 k8s-ansible/k8s-pkgs/        ← playbook 同目录
    │  group_vars 设 offline_mode: true
    ▼
 ansible-playbook -i inventory.ini site.yml   ← 全程内网
@@ -294,7 +300,7 @@ echo "    kube-flannel.yml / calico.yaml / calico-vxlan.yaml"
 | `kube-flannel.yml` | GitHub flannel releases | flannel 部署清单（04 号 play apply 它） |
 | `nerdctl-full-2.4.1-linux-<arch>.tar.gz` | GitHub nerdctl releases | 可选，Docker 兼容 CLI |
 
-### 3.3 rpm 包（5 个 + 1 个 key，RedHat 系）
+### 3.3 rpm 包（最小 5 个 + 1 个 key；新版工具还会收集全部依赖）
 
 | 文件 | 说明 |
 | ---- | ---- |
@@ -353,7 +359,7 @@ docker pull --platform linux/arm64 registry.k8s.io/kube-apiserver:v1.37.1
 docker save -o kube-apiserver-v1.37.1.tar registry.k8s.io/kube-apiserver:v1.37.1
 ```
 
-第 5 节脚本已把 `--platform` 封装好，异构收集只需 `TARGET_ARCH=arm64 bash collect-offline.sh`。
+推荐的 Go 工具在选择 ARM64 后会对镜像 manifest 和 Docker 拉取统一使用 `linux/arm64`，安装包与系统依赖也按该架构收集。旧版 5.2 脚本则通过 `TARGET_ARCH=arm64 bash collect-offline.sh` 指定架构。
 
 :::caution 三个架构相关的经典坑
 1. **导入必须带命名空间**：kubelet/crictl 只看 containerd 的 `k8s.io` 命名空间，`ctr images import` 不加 `-n k8s.io` 会导到 default 命名空间，看起来成功了但 Pod 就是拉不到镜像；
@@ -365,7 +371,59 @@ docker save -o kube-apiserver-v1.37.1.tar registry.k8s.io/kube-apiserver:v1.37.1
 
 manifest list 机制下 k8s 本身支持异构集群，但离线模式要**两套架构的资源各收集一份**（脚本跑两次，一次 `TARGET_ARCH=amd64`、一次 `TARGET_ARCH=arm64`），且控制机 `fetch/copy` 分发链路不区分架构——原 playbook 用 `go_arch` 变量按**每台节点自己的 facts** 判断架构，二进制包和镜像 tar 需要在控制机按架构分目录管理后改 copy 的 src 路径。单架构集群（绝大多数场景）无需处理，按第 5 节正常收集即可。
 
-## 5. 一键收集脚本（联网机执行）
+## 5. 一键收集离线资源（联网机执行）
+
+### 5.1 推荐：单 Go 入口收集安装包和镜像
+
+进入本目录下的 `k8s-offline-install/`，确保本机 Docker 已启动，然后执行：
+
+```bash
+cd k8s-offline-install
+go run k8s-offline-install.go
+```
+
+1. 选择 **1. 新获取资源**，输入架构、Kubernetes 版本、Flannel/Calico 和加速源；生成清单后选择客户节点操作系统，再确认控制机沿用节点环境或单独选择控制机系统/架构，核对计划后自动下载安装包。
+2. 再执行一次并选择 **2. 检测镜像**，检测通过后输入 `y`，自动使用 Docker 下载镜像并分包。
+3. 安装包下载失败或第一次跳过下载时，可选择 **3. 下载离线安装包**，直接复用上次版本、架构和插件，并重新确认节点/控制机目标环境。
+
+镜像或安装包下载前会检测同名解压目录、`.tar.gz` 和 `.sha256`；存在时列出并询问是否覆盖，输入 `y` 才重新下载替换，回车/`n` 保留原产物且不启动下载。
+
+所有产物统一位于 `output/`，并细分为四类：`archives/` 按版本、系统和架构分目录保存待上传压缩包和 SHA256，`manifests/` 保存清单与状态，`images/` 保存镜像解压目录，`packages/` 保存安装包解压目录。其中 `output/manifests/accelerated-images.tsv` 供选项 2 检测和下载镜像，`output/manifests/k8s-offline-install.md` 是可读清单，`output/manifests/k8s-offline-install-state.yaml` 保存上次配置；源码根目录不再散落这些产物。
+
+目标系统主菜单合并为 RHEL 系列、Ubuntu/Debian、银河麒麟高级服务器三类，再选择具体版本：RHEL 8/9/10、Ubuntu 22.04/24.04、Debian 12、麒麟 V10 SP1/SP2/SP3/SP3-2403。相同系列的包名清单一致，但系统包版本和依赖仍需按实际版本解析。程序使用对应系统的 Docker 容器；麒麟四个版本均有官方 `kylin-server-platform` 对应 tag。其他定制国产化节点通过 `OFFLINE_OS_IMAGE` 指定与客户一致的镜像，定制控制机使用 `OFFLINE_CONTROL_OS_IMAGE`；不能用 Rocky 的系统依赖代替麒麟依赖，也不能把节点架构的包安装到不同架构的控制机。
+
+最终按版本、目标系统和架构生成独立归档目录，两个单独包及各自 SHA256 都放在其中：
+
+```text
+output/archives/k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>/
+├── k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>.tar.gz
+├── k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>.tar.gz.sha256
+├── k8s-accelerated-images-linux-<架构>.tar.gz
+└── k8s-accelerated-images-linux-<架构>.tar.gz.sha256
+```
+
+两类单包都就绪且镜像包内实际版本与安装包一致时，还会在同一版本归档目录生成 `k8s-offline-bundle-<版本>-<目标系统>-<架构>.tar.gz` 及 SHA256，例如 `output/archives/k8s-offline-packages-rocky10-v1.38.0-linux-arm64/k8s-offline-bundle-1.38.0-rocky10-arm64.tar.gz`。整合包内平铺包含两个单包及各自 SHA256，可用于相同版本、系统和架构环境的直接复用；配套包缺失或版本不一致时不生成。
+
+安装包中直接包含 containerd/runc/CNI/nerdctl、插件 YAML、节点 `rpms/` 或 `debs/`；节点系统包包含 kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、代理模式对应的用户态工具和解析出的依赖。控制机 Ansible 包独立放在 `ansible-rpms/` 或 `ansible-debs/`，优先收集 `ansible-core`，仓库无候选时回退 `ansible`，同时包含 Python 和依赖；实际选择见 `ansible-package.txt`，节点/控制机环境和代理模式见 `offline-packages.yaml`。解压方法见第 7 节，组件版本必须与 `group_vars/all.yml` 对齐。
+
+kube-proxy 自动规则：
+
+| Kubernetes | 自动模式 / 收集包 | 原因 |
+|---|---|---|
+| v1.25~v1.28 | `iptables` / `iptables` | 无 nftables 后端，使用稳定模式 |
+| v1.29~v1.30 | `iptables` / `iptables` | nftables 仍为 Alpha，不自动用于生产 |
+| v1.31~v1.32 | `nftables` / `nftables` | Beta、特性门控默认开启，官方文章称其为更佳模式 |
+| v1.33+ | `nftables` / `nftables` | v1.33 GA，功能完整且适用于生产环境 |
+
+配套 playbook 已改为生成包含 `InitConfiguration`、`ClusterConfiguration` 和 `KubeProxyConfiguration` 的 `kubeadm-init.yaml`，用 `kubeadm init --config` 真正应用该模式。离线包还包含 `kube-proxy-config.yaml` 供核对。手动覆盖只支持 `KUBE_PROXY_MODE=iptables` 或 `nftables`，同时必须把 Ansible 的 `kube_proxy_mode` 改为相同值。
+
+:::caution nftables 主机前提
+所有节点必须满足 **Linux 内核 >= 5.13、nft >= 1.0.1**。playbook 会在 init 前检查。Rocky/RHEL 8、麒麟 V10 等常见旧内核系统如果无法满足，应显式把 Go 工具和 Ansible 同时改成 `iptables`，不要在不满足前提时强行使用 nftables。
+:::
+
+### 5.2 旧版手工 Shell 脚本（仅作原理参考）
+
+以下脚本展示手工收集过程，**不再是推荐入口**：它固定为 Flannel，且只覆盖 Kubernetes RPM，不包含新版 Go 工具的多操作系统、chrony/bash-completion 和 DaoCloud 架构检查能力。
 
 在**能访问公网的机器**上执行（需要 containerd 的 `ctr` 命令和 `curl`；rpm 部分需要 RHEL 系环境）。脚本与 `group_vars/all.yml` 的版本变量一一对应：
 
@@ -479,9 +537,9 @@ done
 # ---------- 4. 清单校验 ----------
 echo ">>> 收集完成：${OUT_DIR}/"
 find ${OUT_DIR} -type f -exec ls -lh {} \; | awk '{print $5, $9}'
-echo ">>> 下一步：把 pkgs/ 的内容平铺到控制机 .k8s-pkgs/，"
-echo "    rpms/ → .k8s-pkgs/rpms/，images-master/ → .k8s-pkgs/images-master/，"
-echo "    images-node/ → .k8s-pkgs/images-node/"
+echo ">>> 下一步：把 pkgs/ 的内容平铺到控制机 k8s-pkgs/，"
+echo "    rpms/ → k8s-pkgs/rpms/，images-master/ → k8s-pkgs/images-master/，"
+echo "    images-node/ → k8s-pkgs/images-node/"
 ```
 
 :::tip 换 k8s 版本时这个脚本怎么改
@@ -497,7 +555,7 @@ flannel 版本与 k8s 版本无绑定关系，按需单独升级。
 镜像下载也可以用 docker（`docker pull --platform ...` + `docker save -o`，导出的 tar 目标机 `ctr import` 同样能导）。连 docker 都没有的最小环境：装个静态版 containerd（恰好就是本清单第一个包）即可获得 `ctr`。
 :::
 
-## 6. Ansible playbook 离线改造（4 个联网点）
+## 6. Ansible playbook 离线改造（镜像、安装包与系统包）
 
 改造原则：**加一个 `offline_mode` 开关，联网任务跳过、本地导入任务接管**，其余任务（系统配置、解压安装、init/join、验证）全部复用原 playbook。
 
@@ -505,10 +563,14 @@ flannel 版本与 k8s 版本无绑定关系，按需单独升级。
 
 ```yaml
 # ---------- 离线安装（离线笔记新增）----------
-offline_mode: true           # true = 离线安装：跳过全部公网下载/镜像拉取，改用 .k8s-pkgs/ 本地资源
+offline_mode: true           # true = 离线安装：跳过全部公网下载/镜像拉取，改用 k8s-pkgs/ 本地资源
                              # 联网环境装集群改回 false，行为与原 playbook 完全一致
 pause_version: "3.10.2"      # 由 "3.10" 改为 kubeadm 实际版本：containerd 沙箱镜像与
                              # kubeadm 预拉清单的 pause 统一 tag，离线只需准备一个 pause 镜像
+
+# 与 Go 收集工具一致的自动代理模式规则：v1.31+ nftables，旧版 iptables
+kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
+kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
 ```
 
 改 `pause_version` 后，`pause_image` 变量（`registry.k8s.io/pause:3.10.2`）与 kubeadm `images list` 输出、第 5 节脚本收集的 pause 镜像**三者同 tag**，不会出现“沙箱镜像配的和导入的不是一个”的隐蔽问题。
@@ -525,10 +587,10 @@ pause_version: "3.10.2"      # 由 "3.10" 改为 kubeadm 实际版本：containe
       when: not (offline_mode | bool)
 
     # 任务「将下载产物分发到所有节点」保持不变
-    # （src 是控制机 .k8s-pkgs/，离线/联网通用）
+    # （src 是控制机 k8s-pkgs/，离线/联网通用）
 ```
 
-跳过下载后，分发任务直接从控制机 `.k8s-pkgs/` 取收集好的 6 个文件（文件名与脚本产物天然一致），后续解压安装任务原样运行。
+跳过下载后，分发任务直接从控制机 `k8s-pkgs/` 取收集好的 6 个文件（文件名与脚本产物天然一致），后续解压安装任务原样运行。
 
 ### 6.3 改造点二：03 号 play 的仓库配置与 rpm 下载 → 跳过，gpg key 改本地
 
@@ -550,7 +612,7 @@ RedHat 分支的 6 个任务加 when（其余 RedHat 任务不动）：
 ```yaml
     - name: 离线 | 整目录分发 rpm 到所有节点
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/rpms/"    # 结尾带 /：复制目录内容
+        src: "{{ playbook_dir }}/k8s-pkgs/rpms/"    # 结尾带 /：复制目录内容
         dest: "{{ download_dir }}/rpms/"
       when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
 ```
@@ -575,7 +637,7 @@ RedHat 分支的 6 个任务加 when（其余 RedHat 任务不动）：
         dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
 ```
 
-Debian 分支离线：仓库配置/版本校验/apt install 同理跳过，改用 `dpkg -i` 装 `.k8s-pkgs/debs/` 下的本地 deb（收集方法见 3.3 节）。
+Debian 分支离线：仓库配置、版本校验和在线 `apt install` 任务追加 `not (offline_mode | bool)`；本地安装统一使用 6.6 的 `apt-get --no-download .../debs/*.deb`。不要只用 `dpkg -i` 后再执行可能联网的 `apt-get -f install`，前者不能自行表达完整依赖修复，后者在离线机上会失败。
 
 ### 6.4 改造点三：04 号 play 的 crictl pull → ctr import
 
@@ -585,7 +647,7 @@ Debian 分支离线：仓库配置/版本校验/apt install 同理跳过，改�
     # ---------- 4.1 离线 | 分发并导入 master 镜像（offline_mode）----------
     - name: 离线 | 分发镜像 tar 到主节点
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/images-master/"   # 9 个 tar：控制平面 5 + 全节点 4
+        src: "{{ playbook_dir }}/k8s-pkgs/images-master/"   # 9 个 tar：控制平面 5 + 全节点 4
         dest: "{{ download_dir }}/images/"
       when: offline_mode | bool and not k8s_initialized.stat.exists
 
@@ -627,13 +689,13 @@ Debian 分支离线：仓库配置/版本校验/apt install 同理跳过，改�
 
 ### 6.5 改造点四：05 号 play 的 node 加镜像导入
 
-flannel/kube-proxy/pause 是每节点都要的镜像，node join 之前必须就位——否则 node 加入后 Pod 全卡 `ImagePullBackOff`。在 `hosts: k8s_nodes` play 的最前面（`joined` 检查之前）插入：
+flannel/kube-proxy/pause 是每节点都要的镜像，node join 之前必须就位——否则 node 加入后 Pod 全卡 `ImagePullBackOff`。在 `hosts: k8s_nodes` play 中，把下面的导入任务放在 **`joined` 状态检查并注册结果之后、`kubeadm join` 之前**（不能在 `joined` 注册前引用 `joined.stat.exists`）：
 
 ```yaml
     # ---------- 离线 | node 节点导入所需镜像（offline_mode，join 前必须就位）----------
     - name: 离线 | 分发 node 镜像 tar（4 个：kube-proxy/pause/flannel/flannel-cni-plugin）
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/.k8s-pkgs/images-node/"
+        src: "{{ playbook_dir }}/k8s-pkgs/images-node/"
         dest: "{{ download_dir }}/images/"
       when: offline_mode | bool and not joined.stat.exists
 
@@ -654,36 +716,114 @@ flannel/kube-proxy/pause 是每节点都要的镜像，node join 之前必须就
 
 flannel 的 Deployment 资源里没写 `imagePullPolicy`，tag 非 `latest` 时默认 `IfNotPresent`——本地已导入就直接用，不会再碰 ghcr.io。
 
-### 6.6 系统包（chrony、bash-completion）的离线处理
+### 6.6 系统包（chrony、bash-completion、iptables/nftables）的完全离线处理
 
-01 号 play 装 chrony、04 号 play 装 bash-completion 走的是**系统软件源**，不走公网 k8s 资源。离线环境给节点配好本地 yum 源（挂载系统 ISO 做 `file://` 源，或内网镜像源）即可，playbook 无需改动；若最小化系统已预装 chrony，任务幂等自动跳过。
+新版 Go 工具已把 chrony、bash-completion、自动代理模式对应的系统包及其依赖一起放入 `rpms/` 或 `debs/`。因此不能再保留“离线节点配置本地 yum/apt 源”这一前置条件，应在 01 号 play 的「安装 chrony」任务之前加入本地分发和安装：
+
+```yaml
+    # ---------- 1.4 离线 | 提前分发并安装全部本地系统/K8s 包 ----------
+    # 安装三件套发生在这里不会影响后续 02/03：containerd 仍按原顺序安装，
+    # 03 的本地安装任务会幂等跳过已安装版本。
+    - name: 离线 | 分发 RPM 到所有节点（RedHat/麒麟）
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/k8s-pkgs/rpms/"
+        dest: "{{ download_dir }}/rpms/"
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 离线 | RedHat/麒麟从本地 RPM 安装（禁止联网）
+      ansible.builtin.shell: |
+        set -o pipefail
+        rpm --import "{{ download_dir }}/rpms/repomd.xml.key"
+        dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 离线 | 分发 DEB 到所有节点（Ubuntu/Debian）
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/k8s-pkgs/debs/"
+        dest: "{{ download_dir }}/debs/"
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
+
+    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载）
+      ansible.builtin.shell: |
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download \
+          --no-install-recommends {{ download_dir }}/debs/*.deb
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
+```
+
+原「安装 chrony」任务增加以下条件，避免它再次访问在线仓库：
+
+```yaml
+    - name: 安装 chrony（联网模式）
+      ansible.builtin.package:
+        name: chrony
+        state: present
+      when: not (offline_mode | bool)
+```
+
+后面的 NTP 配置和 chrony 启动任务保持原逻辑。04 号 play 原「安装 bash-completion」任务同样追加 `when: not (offline_mode | bool)`，只跳过包管理器安装，后续 kubectl 补全配置仍正常执行。`apt-get --no-download` 在缺少依赖时会直接失败，而不是偷偷联网，便于发现“收集系统/版本与客户机不一致”的问题。
+
+### 6.7 控制机没有 ansible 命令时的离线安装
+
+Ansible 只运行在控制机，受管 master/node 不需要安装。新版 Go 工具已单独收集 `ansible-rpms/` 或 `ansible-debs/`，其中包含 `ansible-core`（无候选时回退 `ansible`）、Python 和依赖。两个压缩包解压后，在控制机按实际包格式执行一种命令：
+
+```bash
+# RPM：RHEL/Rocky/Alma/麒麟控制机
+cd k8s-ansible
+sudo dnf -y localinstall --disablerepo='*' k8s-pkgs/ansible-rpms/*.rpm
+
+# DEB：Ubuntu/Debian 控制机（不要与上面的 RPM 命令同时执行）
+# sudo apt-get install -y --no-download --no-install-recommends k8s-pkgs/ansible-debs/*.deb
+
+ansible --version
+ansible-playbook --version
+```
+
+`ansible-package.txt` 记录实际收集的是 `ansible-core` 还是 `ansible`，`offline-packages.yaml` 的 `ansible_control` 记录收集时使用的系统、架构和镜像。若安装时报缺依赖，应检查控制机与该记录是否一致，不能用节点包或其他发行版的包凑依赖。
+
+:::warning 不要把 Ansible 包分发到所有节点
+节点只使用 `rpms/` 或 `debs/`；`ansible-rpms/`、`ansible-debs/` 和 `ansible-package.txt` 只留在控制机。RPM 的 `--disablerepo='*'` 与 DEB 的 `--no-download` 都是为了防止安装过程访问公网。
+:::
 
 ## 7. 离线部署执行步骤（测试清单）
 
+服务器端推荐使用 `k8s-offline-install/k8s-offline-deploy.sh`。把该脚本、一个 `k8s-offline-bundle-*.tar.gz` 和对应 SHA256 上传到任意目录即可，也可使用已解出的两个单包；先执行 `bash k8s-offline-deploy.sh` 完成整合包及内部单包校验、资源解压、Ansible 离线安装及 `inventory.ini` 模板生成；手工替换清单中的示例 IP/主机名并删除 `CHANGE_ME`，核对 `group_vars/all.yml` 后，再执行 `bash k8s-offline-deploy.sh --deploy`。脚本自动检查脚本目录、当前目录、其中的 `archives/` 及下一级 `k8s-offline-packages-*-linux-*` 版本归档目录，不固定 `/data/k8s`，版本或架构不一致会停止。检测到已有 `k8s-pkgs/` 或 `inventory.ini` 时会询问是否覆盖：`y` 替换并保留 `.backup.*` 备份，回车/`n` 保留原文件。仍需准备配套 `site.yml`、`plays/` 和 `group_vars/all.yml`，它们不包含在资源压缩包中。
+
+以下为不使用脚本时的手动命令：
+
 ```bash
 # ===== 联网收集机 =====
-bash collect-offline.sh                      # 产出 k8s-offline-v1.37.1-linux-amd64/
-# 核对产物：pkgs 6 个文件、rpms 6 个、images-master 9 个 tar、images-node 4 个 tar
+cd k8s-offline-install
+go run k8s-offline-install.go   # 选 1：生成清单并下载安装包
+go run k8s-offline-install.go   # 选 2：检测并下载镜像
+cd output/archives/k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>
+sha256sum -c k8s-offline-packages-*.sha256
+sha256sum -c k8s-accelerated-images-linux-*.sha256
+cd ../../..
 
-# ===== 拷贝到控制机（scp / U 盘）=====
-cp k8s-offline-*-linux-amd64/pkgs/*   k8s-ansible/.k8s-pkgs/        # 平铺
-cp -r k8s-offline-*-linux-amd64/rpms  k8s-ansible/.k8s-pkgs/
-cp -r k8s-offline-*-linux-amd64/images-master k8s-ansible/.k8s-pkgs/
-cp -r k8s-offline-*-linux-amd64/images-node   k8s-ansible/.k8s-pkgs/
+# ===== 将对应版本归档目录中的两个压缩包拷贝到控制机（scp / U 盘）后解压 =====
+mkdir -p k8s-ansible/k8s-pkgs
+tar -xzf k8s-offline-packages-*.tar.gz -C k8s-ansible/k8s-pkgs/
+tar -xzf k8s-accelerated-images-linux-*.tar.gz -C k8s-ansible/k8s-pkgs/
+# 核对：二进制和插件 YAML 平铺，节点 rpms/debs、控制机 ansible-rpms/ansible-debs、
+#       ansible-package.txt、images-master/、images-node/ 均存在
 
 # ===== 控制机 =====
-# 1. group_vars/all.yml：offline_mode: true，pause_version: "3.10.2"
-# 2. 按 6.2~6.5 改造 playbook（共 4 个联网点）
+# 0. 没有 ansible 命令时，按 6.7 从 ansible-rpms/ 或 ansible-debs/ 本地安装
+# 1. group_vars/all.yml：offline_mode: true；K8s/pause/containerd/runc/CNI/nerdctl 版本与产物一致
+#    kube_proxy_mode 按 k8s_minor 自动判断；手动覆盖时须与 offline-packages.yaml 一致
+# 2. 按 6.2~6.6 改造 playbook，包含本地 RPM/DEB 与系统包安装；Calico 按 2.5 节替换清单任务
 # 3. inventory.ini 改节点 IP，SSH 免密照旧
+ansible --version
 ansible all -i inventory.ini -m ping            # 连通性
 ansible-playbook -i inventory.ini site.yml --syntax-check
 ansible-playbook -i inventory.ini site.yml      # 全程内网，失败即中止，可重跑
 
 # ===== 部署后抽查（任意节点）=====
 crictl images | grep -c registry.k8s.io         # master 应 ≥7
-crictl images | grep flannel                    # 每台节点都应有
+crictl images | grep -E 'flannel|calico'         # 每台节点都应有本次选择的 CNI
 kubectl get nodes -o wide                       # 全部 Ready
 kubectl get pods -A                             # 全部 Running
+kubectl -n kube-system get cm kube-proxy -o yaml | grep 'mode:'  # 与自动策略一致
 ```
 
 :::tip 联网/离线双模式

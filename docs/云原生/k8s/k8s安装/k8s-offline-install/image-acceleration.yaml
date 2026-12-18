@@ -1,0 +1,13 @@
+image_acceleration:
+  # 多个平台可同时启用可用状态，运行时选择本次使用哪一个；默认 DaoCloud
+  daocloud:
+    enabled: true
+    acceleration_domain: "m.daocloud.io"
+  ucloud:
+    enabled: true
+    acceleration_domain: "uhub.service.ucloud.cn"
+    target_repository: "996.icu"
+    # 只写变量引用；读取顺序：当前目录 .env → 系统环境变量 → ~/.zshrc.local 文件
+    public_key: "${UCLOUD_PUBLIC_KEY}"
+    private_key: "${UCLOUD_PRIVATE_KEY}"
+    # project_id: "org-xxx"  # 子账号或指定非默认项目时填写

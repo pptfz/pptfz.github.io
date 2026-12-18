@@ -28,3 +28,8 @@ yarn-error.log*
 /.backup-*/
 *.bak
 *.backup
+
+# k8s 离线工具生成的清单、状态、镜像包和安装包统一放在 output，不提交
+/docs/云原生/k8s/k8s安装/k8s-offline-install/output/
+# go build 在源码目录产生的编译产物，只保留 .go 源码
+/docs/云原生/k8s/k8s安装/k8s-offline-install/k8s-offline-install

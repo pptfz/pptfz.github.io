@@ -1,0 +1,18 @@
+# ============================================================
+# kubeadm 一键部署 Kubernetes 集群（v1.37）—— 入口
+# 完全按照 kubernetes.io 官方文档步骤，5 个 play 对应手工笔记第 1~5 节
+#
+# 使用方法：
+#   ansible-playbook -i inventory.ini site.yml
+#
+# 设计原则：
+#   - 失败即中止：任一节点任一任务失败，整个部署立即停止（any_errors_fatal）
+#   - 可重复执行：所有任务幂等，已完成的步骤自动跳过
+#   - 自动识别操作系统：RedHat 系走 yum 分支，Debian/Ubuntu 走 apt 分支
+# ============================================================
+
+- import_playbook: plays/01-prepare.yml
+- import_playbook: plays/02-containerd.yml
+- import_playbook: plays/03-k8s-packages.yml
+- import_playbook: plays/04-master-init.yml
+- import_playbook: plays/05-node-join.yml
