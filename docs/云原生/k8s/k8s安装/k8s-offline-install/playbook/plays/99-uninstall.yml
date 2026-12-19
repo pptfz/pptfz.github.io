@@ -1,0 +1,599 @@
+# ============================================================
+# 步骤 99 | 完全卸载：撤销 site.yml 做过的全部操作
+#
+# 用途：把节点恢复到"没装过这套集群"的状态，用来在不恢复虚拟机快照的前提下
+#       重新验证一次完整安装。
+#
+# 入口：
+#   ansible-playbook -i inventory.ini uninstall.yml
+#   或：bash k8s-offline-deploy.sh --uninstall
+#
+# 设计原则：
+#   1. 可重复执行：每一步都先判断再动手，已经清理过的节点再跑一遍不会报错。
+#   2. 不破坏操作系统：只删本套部署装上去的东西（k8s 三件套、containerd、runc、
+#      nerdctl、CNI 插件、buildkit）以及它们产生的数据目录；删除 /usr/local 下的
+#      二进制前先用 rpm -qf 确认该文件不属于任何系统包，属于系统包的一律跳过。
+#   3. 还原被修改的系统配置：/etc/hosts、/etc/fstab 的 swap 行、SELinux 配置、
+#      /etc/modules-load.d/k8s.conf、/etc/sysctl.d/k8s.conf、/root/.kube、/root/.bashrc 块。
+#   4. 失败不阻断其它节点（any_errors_fatal: false）：卸载要尽量把每台都清干净，
+#      一台出问题不能挡住其它台；最后由「残留检查」逐台报告哪些没清干净。
+#   5. 不切断 Ansible 自身的连接：卸载全程不启用防火墙、不执行 setenforce 1。
+#
+# 无法撤销、需要人工知悉的三项（见 README）：
+#   - 主机名：01 按 inventory 设置过，原始主机名无记录，卸载不还原（重装会再设一次）。
+#   - 系统时间：01 校正过节点时间，时间本身无法"撤销"。
+#   - SELinux：写回配置值后需重启节点才彻底生效；卸载过程不执行 setenforce 1。
+# ============================================================
+- name: 步骤 99 | 完全卸载 Kubernetes 与容器运行时（所有节点）
+  hosts: k8s_cluster
+  any_errors_fatal: false
+  become: true
+  tasks:
+    # ---------- 99.0 卸载前现状（用于和卸载后逐项对照）----------
+    - name: 采集卸载前现状（不阻断）
+      ansible.builtin.shell: |
+        echo "主机名：$(hostname)"
+        echo "kubelet 服务：$(systemctl is-active kubelet 2>/dev/null || echo 未运行)"
+        echo "containerd 服务：$(systemctl is-active containerd 2>/dev/null || echo 未运行)"
+        echo "kubeadm：$(command -v kubeadm || echo 无)"
+        echo "containerd 二进制：$(ls /usr/local/bin/containerd 2>/dev/null || echo 无)"
+        echo "/etc/kubernetes：$(ls -d /etc/kubernetes 2>/dev/null || echo 无)"
+        echo "/var/lib/kubelet：$(ls -d /var/lib/kubelet 2>/dev/null || echo 无)"
+        echo "/var/lib/etcd：$(ls -d /var/lib/etcd 2>/dev/null || echo 无)"
+        echo "/var/lib/containerd：$(ls -d /var/lib/containerd 2>/dev/null || echo 无)"
+        echo "swap：$(free -m | awk '/Swap/{print $2}') MB"
+        echo "SELinux 配置：$(grep '^SELINUX=' /etc/selinux/config 2>/dev/null || echo 无)"
+      register: before_state
+      changed_when: false
+      failed_when: false
+
+    - name: 显示卸载前现状
+      ansible.builtin.debug:
+        msg: "{{ before_state.stdout_lines | default(['(未采集到输出)']) }}"
+
+    # ---------- 99.1 kubeadm reset（必须在删除二进制之前执行）----------
+    # kubeadm reset 负责：停止 kubelet、删除 /etc/kubernetes 与 /var/lib/kubelet、
+    # 删除 /var/lib/etcd、清理 /etc/cni/net.d，以及**只删除 KUBE-/CNI- 前缀的
+    # iptables 链**（保留用户自有规则）。这一步之后集群成员关系自然失效。
+    - name: kubeadm reset（清理集群状态与 iptables/ipvs 规则）
+      ansible.builtin.shell: |
+        if ! command -v kubeadm >/dev/null 2>&1; then
+          echo "kubeadm 不存在，跳过 reset（后续任务会直接清理目录）"
+          exit 0
+        fi
+        kubeadm reset -f --cri-socket=unix:///run/containerd/containerd.sock 2>&1 | tail -8 || true
+        echo "kubeadm reset 已执行"
+      register: kubeadm_reset
+      changed_when: "'已执行' in kubeadm_reset.stdout"
+      failed_when: false
+
+    # ---------- 99.2 停止并禁用服务 ----------
+    - name: 停止并禁用 kubelet / containerd
+      ansible.builtin.shell: |
+        done_list=""
+        for s in kubelet containerd; do
+          if systemctl cat "$s.service" >/dev/null 2>&1; then
+            systemctl stop "$s" >/dev/null 2>&1 || true
+            systemctl disable "$s" >/dev/null 2>&1 || true
+            done_list="$done_list $s"
+          fi
+        done
+        if [ -n "$done_list" ]; then echo "已停止并禁用：$done_list"; else echo "没有需要停止的服务"; fi
+      register: svc_stop
+      changed_when: "'已停止并禁用' in svc_stop.stdout"
+      failed_when: false
+
+    # ---------- 99.3 删除 CNI 遗留的网络接口 ----------
+    # calico 会创建 cali*（每 Pod 一个）、tunl0、vxlan.calico；flannel 创建 flannel*；
+    # bridge CNI 创建 cni0。这些接口不删干净，重装时 kubelet 会拿到旧的 Pod 网段状态。
+    - name: 删除 CNI 遗留的网络接口
+      ansible.builtin.shell: |
+        removed=""
+        for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1); do
+          case "$dev" in
+            cali*|tunl0|vxlan.calico|flannel*|cni0)
+              if ip link delete "$dev" >/dev/null 2>&1; then
+                removed="$removed $dev"
+              fi
+              ;;
+          esac
+        done
+        if [ -n "$removed" ]; then echo "已删除网络接口：$removed"; else echo "没有需要删除的 CNI 网络接口"; fi
+      register: cni_links
+      changed_when: "'已删除网络接口' in cni_links.stdout"
+      failed_when: false
+
+    # ---------- 99.4 清理 k8s / CNI 遗留的 iptables 链 ----------
+    # kubeadm reset 已处理过一遍；这里是兜底（例如 kubeadm 已被手动删掉的情况）。
+    # 只删除 KUBE-/CNI-/CALICO- 前缀的自定义链与跳转规则，**不动用户自有规则**。
+    - name: 清理 k8s / CNI 遗留的 iptables 链（只删 KUBE-/CNI-/CALICO- 前缀）
+      ansible.builtin.shell: |
+        if ! command -v iptables >/dev/null 2>&1; then
+          echo "iptables 不存在，跳过"
+          exit 0
+        fi
+        removed=0
+        tmp="$(mktemp)"
+        for table in filter nat mangle; do
+          iptables -t "$table" -S 2>/dev/null | grep -E '^-A .*-j (KUBE|CNI|CALICO)' | sed 's/^-A /-D /' > "$tmp" || true
+          # 用临时文件重定向而不是管道 / here-string：
+          #   1) here-string（<<<）是 bash 语法，Debian/Ubuntu 的 /bin/sh 是 dash，会直接语法报错，
+          #      而本任务 failed_when: false → 静默什么都不清；
+          #   2) 管道会让 while 循环跑在子 shell 里，removed 计数丢失。
+          while read -r rule; do
+            [ -n "$rule" ] || continue
+            if iptables -t "$table" $rule >/dev/null 2>&1; then removed=$((removed + 1)); fi
+          done < "$tmp"
+          for chain in $(iptables -t "$table" -S 2>/dev/null | grep -E '^-N (KUBE|CNI|CALICO)' | awk '{print $2}'); do
+            iptables -t "$table" -F "$chain" >/dev/null 2>&1 || true
+            if iptables -t "$table" -X "$chain" >/dev/null 2>&1; then removed=$((removed + 1)); fi
+          done
+        done
+        rm -f "$tmp"
+        if command -v ipvsadm >/dev/null 2>&1; then ipvsadm --clear >/dev/null 2>&1 || true; fi
+        echo "已清理 ${removed} 条 k8s/CNI 相关的 iptables 规则与链"
+      register: ipt_clean
+      changed_when: "'已清理' in ipt_clean.stdout and '已清理 0 条' not in ipt_clean.stdout"
+      failed_when: false
+
+    # ---------- 99.5 卸载 k8s 三件套及依赖包 ----------
+    - name: 卸载 kubelet / kubeadm / kubectl / kubernetes-cni / cri-tools
+      ansible.builtin.shell: |
+        log=/tmp/k8s-uninstall-pkg.log
+        : > "$log"
+        if command -v rpm >/dev/null 2>&1; then
+          pkgs=""
+          for p in kubelet kubeadm kubectl kubernetes-cni cri-tools; do
+            if rpm -q "$p" >/dev/null 2>&1; then pkgs="$pkgs $p"; fi
+          done
+          if [ -z "$pkgs" ]; then
+            echo "没有已安装的 k8s 三件套包"
+            exit 0
+          fi
+          echo "待卸载：$pkgs"
+          if ! dnf -y remove --disablerepo='*' $pkgs >>"$log" 2>&1; then
+            echo "dnf remove 未成功，改用 rpm -e --nodeps 强制卸载" >&2
+            rpm -e --nodeps $pkgs >>"$log" 2>&1 || true
+          fi
+          tail -5 "$log"
+          left=""
+          for p in $pkgs; do rpm -q "$p" >/dev/null 2>&1 && left="$left $p"; done
+          if [ -n "$left" ]; then
+            echo "===== 卸载后仍残留的包：$left =====" >&2
+            exit 1
+          fi
+          echo "已卸载：$pkgs"
+        elif command -v dpkg >/dev/null 2>&1; then
+          pkgs=""
+          for p in kubelet kubeadm kubectl kubernetes-cni cri-tools; do
+            if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then
+              pkgs="$pkgs $p"
+            fi
+          done
+          if [ -z "$pkgs" ]; then
+            echo "没有已安装的 k8s 三件套包"
+            exit 0
+          fi
+          echo "待卸载：$pkgs"
+          apt-mark unhold $pkgs >>"$log" 2>&1 || true
+          DEBIAN_FRONTEND=noninteractive apt-get -y purge $pkgs >>"$log" 2>&1 || true
+          DEBIAN_FRONTEND=noninteractive apt-get -y autoremove >>"$log" 2>&1 || true
+          tail -5 "$log"
+          # 与 RPM 分支对齐：逐包复核，仍在位则判定该节点卸载失败。
+          # 早先的 Debian 分支只 purge 三件套、且用 || true 吞掉全部失败，
+          # kubernetes-cni / cri-tools 留在系统里，/opt/cni 仍归 dpkg 所有。
+          left=""
+          for p in $pkgs; do
+            dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' && left="$left $p"
+          done
+          if [ -n "$left" ]; then
+            echo "===== 卸载后仍残留的包：$left =====" >&2
+            exit 1
+          fi
+          echo "已卸载：$pkgs"
+        else
+          echo "未识别的包管理器，跳过"
+        fi
+      register: pkg_remove
+      changed_when: "'已卸载：' in pkg_remove.stdout"
+      failed_when: pkg_remove.rc != 0
+
+    # ---------- 99.6 删除容器运行时二进制与配置 ----------
+    # 02 解压了两个 tarball 到 /usr/local，落地文件必须按这两个包的实际清单清理：
+    #   containerd-2.4.1-linux-arm64.tar.gz → bin/{containerd,containerd-shim-runc-v2,containerd-stress,ctr}
+    #   nerdctl-full-2.4.1-linux-arm64.tar.gz → bin/ 下 42 个文件 + lib/systemd/system/*.service
+    #                                        + libexec/cni/ + share/doc/{nerdctl,nerdctl-full}/
+    # 早期版本按手写文件名逐个删，漏掉了 containerd-stress、buildg、buildkit-cni-*、ctr-enc/ctr-remote、
+    # fuse-overlayfs、gomodjail、rootlessctl、stargz-* 等一整批；这里改为「按家族前缀匹配 + rpm 归属保护」，
+    # 覆盖版本漂移，同时仍然不会误删系统包自带的文件。
+    - name: 删除 containerd / runc / nerdctl / buildkit / CNI 的二进制与配置
+      ansible.builtin.shell: |
+        removed=""
+        skipped=""
+        # 文件是否属于系统包：RPM 系用 rpm -qf，DEB 系用 dpkg -S。
+        # 早先只有 rpm 分支，Debian/Ubuntu 上 command -v rpm 为假 → 归属保护整体失效，
+        # /opt/cni 这类由 kubernetes-cni deb 拥有的目录会被无条件 rm -rf，
+        # 留下「dpkg 数据库里有记录、文件却没了」的坏状态。
+        pkg_owns() {
+          if command -v rpm >/dev/null 2>&1; then
+            rpm -qf "$1" >/dev/null 2>&1
+          elif command -v dpkg >/dev/null 2>&1; then
+            dpkg -S "$1" >/dev/null 2>&1
+          else
+            return 1
+          fi
+        }
+        # /usr/local/bin 与 /usr/local/sbin 下属于本次部署解压进来的家族
+        for dir in /usr/local/bin /usr/local/sbin; do
+          [ -d "$dir" ] || continue
+          for f in "$dir"/*; do
+            [ -f "$f" ] || [ -L "$f" ] || continue
+            b="$(basename "$f")"
+            case "$b" in
+              containerd*|ctr|ctr-*|nerdctl*|buildkit*|buildctl|buildg|runc|rootlesskit|rootlessctl|\
+              bypass4netns|bypass4netnsd|tini|fuse-overlayfs|gomodjail|ctd-decoder|stargz-*|\
+              soci|soci-*|critest|vpnkit|slirp4netns) ;;
+              *) continue ;;
+            esac
+            if pkg_owns "$f"; then
+              skipped="$skipped $dir/$b"
+              continue
+            fi
+            if rm -f "$f"; then removed="$removed $dir/$b"; fi
+          done
+        done
+        # 02 用 install 命令单独装到 /usr/local/sbin 的 runc（不在 tarball 里）
+        for f in /etc/crictl.yaml; do
+          [ -e "$f" ] || continue
+          if pkg_owns "$f"; then
+            skipped="$skipped $f"; continue
+          fi
+          rm -f "$f" && removed="$removed $f"
+        done
+        # 目录级清理：整棵树删掉前确认其中**没有任何**系统包拥有的文件
+        # （kubernetes-cni 会往 /opt/cni/bin 装文件；包卸载失败时这里必须整体保留）
+        # 一次调用查完整棵树：rpm -qf / dpkg -S 对未归属的文件报错到 stderr 并返回非 0，
+        # 只要 stdout 有输出就说明树里有系统包拥有的文件。
+        # 不用 here-string + while 循环：<<< 是 bash 语法，Debian 的 /bin/sh 是 dash 会直接语法报错。
+        for d in /usr/local/libexec/cni /usr/local/share/doc/nerdctl /usr/local/share/doc/nerdctl-full \
+                 /opt/cni /etc/containerd ; do
+          [ -d "$d" ] || continue
+          owned=""
+          if command -v rpm >/dev/null 2>&1; then
+            if [ -n "$(find "$d" -type f -exec rpm -qf {} + 2>/dev/null || true)" ]; then owned="yes"; fi
+          elif command -v dpkg >/dev/null 2>&1; then
+            if [ -n "$(find "$d" -type f -exec dpkg -S {} + 2>/dev/null || true)" ]; then owned="yes"; fi
+          fi
+          if [ -n "$owned" ]; then
+            skipped="$skipped $d/"
+            continue
+          fi
+          rm -rf "$d" && removed="$removed $d/"
+        done
+        if [ -n "$removed" ]; then echo "已删除：$removed"; else echo "没有需要删除的运行时文件"; fi
+        if [ -n "$skipped" ]; then echo "以下内容属于系统包，已保留：$skipped"; fi
+      register: rt_files
+      changed_when: "'已删除：' in rt_files.stdout"
+      failed_when: false
+
+    # ---------- 99.6.1 删除 systemd 单元文件（必须覆盖全部搜索路径）----------
+    # 根因（实跑发现）：nerdctl-full 完整包内带 lib/systemd/system/{containerd,buildkit,stargz-snapshotter}.service，
+    # 02 把它解压到 /usr/local 后，单元落在 **/usr/local/lib/systemd/system/** —— 该目录在 systemd 的
+    # 单元搜索路径里，且排在 /usr/lib/systemd/system 之前。因此只删 /usr/lib/systemd/system/containerd.service
+    # 不够：systemctl cat containerd.service 仍会解析到 /usr/local 下那份，残留检查报 containerd.service。
+    # 这里按 systemd 的四个搜索路径逐个清理单元文件、drop-in 目录与 *.wants 开机自启软链。
+    - name: 删除 systemd 单元文件与开机自启软链（覆盖 /etc、/run、/usr/local/lib、/usr/lib）
+      ansible.builtin.shell: |
+        removed=""
+        skipped=""
+        # 归属保护同样覆盖 DEB 系（见 99.6 的说明）：早先只有 rpm 分支。
+        pkg_owns() {
+          if command -v rpm >/dev/null 2>&1; then
+            rpm -qf "$1" >/dev/null 2>&1
+          elif command -v dpkg >/dev/null 2>&1; then
+            dpkg -S "$1" >/dev/null 2>&1
+          else
+            return 1
+          fi
+        }
+        for d in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system; do
+          [ -d "$d" ] || continue
+          for u in containerd containerd-shim buildkit buildkitd stargz-snapshotter kubelet; do
+            for f in "$d/$u.service" "$d/$u.service.d"; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              if [ -f "$f" ] && pkg_owns "$f"; then
+                skipped="$skipped $f"
+                continue
+              fi
+              rm -rf "$f" && removed="$removed $f"
+            done
+          done
+          for w in "$d"/*.wants/containerd.service "$d"/*.wants/kubelet.service "$d"/*.wants/buildkit.service; do
+            [ -e "$w" ] || [ -L "$w" ] || continue
+            rm -f "$w" && removed="$removed $w"
+          done
+        done
+        # 单元清空后把 nerdctl-full 留下的空目录一并清掉
+        if [ -d /usr/local/lib/systemd/system ] && [ -z "$(ls -A /usr/local/lib/systemd/system 2>/dev/null)" ]; then
+          rm -rf /usr/local/lib/systemd && removed="$removed /usr/local/lib/systemd"
+        fi
+        if [ -n "$removed" ]; then echo "已删除单元：$removed"; else echo "没有需要删除的 systemd 单元"; fi
+        if [ -n "$skipped" ]; then echo "以下单元属于系统包，已保留：$skipped"; fi
+      register: unit_files
+      changed_when: "'已删除单元' in unit_files.stdout"
+      failed_when: false
+
+    # ---------- 99.7 删除数据目录 ----------
+    - name: 删除容器与集群数据目录
+      ansible.builtin.shell: |
+        removed=""
+        for d in /var/lib/containerd /var/lib/kubelet /var/lib/etcd /var/lib/nerdctl \
+                 /var/lib/buildkit /var/lib/cni /var/lib/dockershim /var/lib/calico \
+                 /run/containerd /var/run/containerd /etc/cni/net.d /etc/kubernetes ; do
+          if [ -d "$d" ]; then rm -rf "$d" && removed="$removed $d"; fi
+        done
+        if [ -n "$removed" ]; then echo "已删除数据目录：$removed"; else echo "没有需要删除的数据目录"; fi
+      register: data_dirs
+      changed_when: "'已删除数据目录' in data_dirs.stdout"
+      failed_when: false
+
+    - name: 重新加载 systemd（服务单元文件已被删除）
+      ansible.builtin.shell: systemctl daemon-reload
+      changed_when: false
+      failed_when: false
+
+    # ---------- 99.8 还原 01 修改过的系统配置 ----------
+    - name: 还原 /etc/hosts（移除 playbook 写入的集群解析块）
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED - k8s cluster"
+        state: absent
+      failed_when: false
+
+    - name: 还原 /etc/fstab 的 swap 行并重新挂载 swap
+      # 01 的实现是 `sed -ri 's/.*swap.*/#&/' /etc/fstab`——给**每一行含 swap 的行**都加一个 #，
+      # 因此真正的 swap 挂载项变成 `#/dev/... none swap ...`，而原本就是注释、只是正文里
+      # 出现 swap 字样的行会变成 `##...`。还原规则必须与之一一对应：
+      #   - 恰好一个 # 且第 3 个字段正好是 swap（fstab：设备 挂载点 类型 选项）→ 是 01 注释掉的，
+      #     取消注释；
+      #   - 两个及以上 # 且含 swap → 原本就是注释，只去掉 01 多加的那个 #，保持注释状态；
+      #   - 其它行一律不动。
+      # 不能用宽松的 `^#.*swap` ——那会把普通注释行也取消注释。
+      # 用 awk 而不是 sed：判定条件涉及"前导 # 的个数 + 第 3 字段"，awk 行为确定且可移植。
+      ansible.builtin.shell: |
+        before="$(md5sum /etc/fstab | cut -d' ' -f1)"
+        tmp="$(mktemp /etc/fstab.XXXXXX)"
+        awk '
+          {
+            line = $0
+            nhash = 0
+            while (substr(line, nhash + 1, 1) == "#") nhash++
+            if (nhash == 1) {
+              body = substr(line, 2)
+              n = split(body, f, /[ \t]+/)
+              i = 1
+              while (i <= n && f[i] == "") i++
+              if (i + 2 <= n && f[i + 2] == "swap") { print body; next }
+            } else if (nhash >= 2 && line ~ /swap/) {
+              print substr(line, 2); next
+            }
+            print line
+          }
+        ' /etc/fstab > "$tmp"
+        chmod "$(stat -c '%a' /etc/fstab 2>/dev/null || echo 644)" "$tmp"
+        mv "$tmp" /etc/fstab
+        after="$(md5sum /etc/fstab | cut -d' ' -f1)"
+        if [ "$before" = "$after" ]; then
+          echo "/etc/fstab 中没有被 01 注释掉的 swap 行（内容未变化）"
+        else
+          swapon -a >/dev/null 2>&1 || true
+          echo "已恢复 /etc/fstab 中的 swap 行并执行 swapon -a"
+          echo "--- 当前已启用的 swap 挂载项 ---"
+          grep -nE '^[^#].*[[:space:]]swap([[:space:]]|$)' /etc/fstab || echo "（无）"
+        fi
+      register: fstab_restore
+      changed_when: "'已恢复' in fstab_restore.stdout"
+      failed_when: false
+
+    - name: 还原内核模块与 sysctl 配置
+      ansible.builtin.shell: |
+        removed=""
+        for f in /etc/modules-load.d/k8s.conf /etc/sysctl.d/k8s.conf; do
+          if [ -f "$f" ]; then rm -f "$f" && removed="$removed $f"; fi
+        done
+        sysctl --system >/dev/null 2>&1 || true
+        if [ -n "$removed" ]; then echo "已删除：$removed"; else echo "没有 k8s 内核模块/sysctl 配置"; fi
+      register: sysctl_restore
+      changed_when: "'已删除：' in sysctl_restore.stdout"
+      failed_when: false
+
+    - name: 还原 SELinux 配置（写回配置值，需重启节点才彻底生效）
+      # 不执行 setenforce 1：卸载过程中把 SELinux 拉回 enforcing 有中断 Ansible 连接的风险。
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: '^SELINUX='
+        line: 'SELINUX={{ uninstall_selinux_mode }}'
+      when: ansible_facts['os_family'] == 'RedHat'
+      failed_when: false
+
+    - name: 还原 root 用户配置（kubectl 凭证与 bashrc 便捷块）
+      ansible.builtin.shell: |
+        removed=""
+        if [ -d /root/.kube ]; then rm -rf /root/.kube && removed="$removed /root/.kube"; fi
+        if [ -f /root/.bashrc ] && grep -q 'ANSIBLE MANAGED: kubectl 补全与别名' /root/.bashrc; then
+          sed -i '/^# BEGIN ANSIBLE MANAGED: kubectl 补全与别名$/,/^# END ANSIBLE MANAGED: kubectl 补全与别名$/d' /root/.bashrc
+          removed="$removed /root/.bashrc 中的 kubectl 补全块"
+        fi
+        if [ -n "$removed" ]; then echo "已删除：$removed"; else echo "没有需要清理的 root 用户配置"; fi
+      register: root_cfg
+      changed_when: "'已删除：' in root_cfg.stdout"
+      failed_when: false
+
+    - name: 删除联网模式写入的 yum / apt 仓库配置
+      ansible.builtin.shell: |
+        removed=""
+        for f in /etc/yum.repos.d/kubernetes.repo /etc/apt/sources.list.d/kubernetes.list; do
+          if [ -f "$f" ]; then rm -f "$f" && removed="$removed $f"; fi
+        done
+        if [ -n "$removed" ]; then echo "已删除：$removed"; else echo "没有 k8s 仓库配置"; fi
+      register: repo_cfg
+      changed_when: "'已删除：' in repo_cfg.stdout"
+      failed_when: false
+
+    # ---------- 99.9 可选：卸载离线包安装的系统包 ----------
+    # 必须放在删除 {{ download_dir }} 之前：需要读取其中的 rpm 列表来判定装了哪些系统包。
+    - name: 卸载离线包安装的系统包（默认关闭，见 group_vars 的 uninstall_remove_system_pkgs）
+      ansible.builtin.shell: |
+        RPM_DIR="{{ download_dir }}/rpms"
+        if [ ! -d "$RPM_DIR" ]; then
+          echo "未找到 $RPM_DIR，无法判定离线包安装了哪些系统包，跳过"
+          exit 0
+        fi
+        pkgs=""
+        for f in "$RPM_DIR"/*.rpm; do
+          [ -f "$f" ] || continue
+          name="$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null || true)"
+          [ -n "$name" ] || continue
+          case "$name" in
+            kubelet|kubeadm|kubectl|kubernetes-cni|cri-tools) continue ;;  # 99.5 已处理
+            systemd|systemd-*|kernel|kernel-*) continue ;;                  # 安装时就跳过了
+          esac
+          if rpm -q "$name" >/dev/null 2>&1; then pkgs="$pkgs $name"; fi
+        done
+        if [ -z "$pkgs" ]; then
+          echo "没有需要卸载的系统包"
+          exit 0
+        fi
+        echo "待卸载：$pkgs"
+        dnf -y remove --disablerepo='*' $pkgs 2>&1 | tail -10 || true
+        echo "已执行 dnf remove（注意：依赖这些包的组件可能已被连带卸载，详见上方输出）"
+      register: syspkg_remove
+      changed_when: "'已执行 dnf remove' in syspkg_remove.stdout"
+      failed_when: false
+      when: uninstall_remove_system_pkgs | bool and ansible_facts['os_family'] == 'RedHat'
+
+    - name: 卸载离线包安装的系统包（Debian 系，默认关闭，见 group_vars 的 uninstall_remove_system_pkgs）
+      # 与上面的 RPM 任务对称。早先只有 RPM 版本：Debian 上 rpm 不存在 → 每个包名都取不到 →
+      # 恒定输出「没有需要卸载的系统包」，开关在 Debian 系上等于失效且毫无提示。
+      ansible.builtin.shell: |
+        DEB_DIR="{{ download_dir }}/debs"
+        if [ ! -d "$DEB_DIR" ]; then
+          echo "未找到 $DEB_DIR，无法判定离线包安装了哪些系统包，跳过"
+          exit 0
+        fi
+        pkgs=""
+        for f in "$DEB_DIR"/*.deb; do
+          [ -f "$f" ] || continue
+          name="$(dpkg-deb -f "$f" Package 2>/dev/null || true)"
+          [ -n "$name" ] || continue
+          case "$name" in
+            kubelet|kubeadm|kubectl|kubernetes-cni|cri-tools) continue ;;  # 99.5 已处理
+          esac
+          if dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -q 'install ok installed'; then
+            pkgs="$pkgs $name"
+          fi
+        done
+        if [ -z "$pkgs" ]; then
+          echo "没有需要卸载的系统包"
+          exit 0
+        fi
+        echo "待卸载：$pkgs"
+        DEBIAN_FRONTEND=noninteractive apt-get -y purge $pkgs 2>&1 | tail -10 || true
+        echo "已执行 apt-get purge（注意：依赖这些包的组件可能已被连带卸载，详见上方输出）"
+      register: syspkg_remove_deb
+      changed_when: "'已执行 apt-get purge' in syspkg_remove_deb.stdout"
+      failed_when: false
+      when: uninstall_remove_system_pkgs | bool and ansible_facts['os_family'] == 'Debian'
+
+    # ---------- 99.10 删除节点上的安装包中转目录 ----------
+    - name: 删除节点上的安装包中转目录 {{ download_dir }}
+      ansible.builtin.file:
+        path: "{{ download_dir }}"
+        state: absent
+      failed_when: false
+
+    # ---------- 99.11 可选：恢复防火墙 ----------
+    - name: 恢复 firewalld / ufw（默认关闭，见 group_vars 的 uninstall_restore_firewall）
+      ansible.builtin.shell: |
+        if command -v systemctl >/dev/null 2>&1 && systemctl cat firewalld.service >/dev/null 2>&1; then
+          systemctl enable --now firewalld >/dev/null 2>&1 && echo "已恢复 firewalld" || echo "firewalld 恢复失败"
+        elif command -v ufw >/dev/null 2>&1; then
+          ufw enable >/dev/null 2>&1 && echo "已恢复 ufw" || echo "ufw 恢复失败"
+        else
+          echo "没有 firewalld / ufw，跳过"
+        fi
+      register: fw_restore
+      changed_when: "'已恢复' in fw_restore.stdout"
+      failed_when: false
+      when: uninstall_restore_firewall | bool
+
+    # ---------- 99.12 卸载后核对 ----------
+    - name: 采集卸载后现状（不阻断）
+      ansible.builtin.shell: |
+        echo "kubelet 服务：$(systemctl is-active kubelet 2>/dev/null || echo 未运行)"
+        echo "containerd 服务：$(systemctl is-active containerd 2>/dev/null || echo 未运行)"
+        echo "kubeadm：$(command -v kubeadm || echo 无)"
+        echo "kubectl：$(command -v kubectl || echo 无)"
+        echo "kubelet：$(command -v kubelet || echo 无)"
+        echo "containerd 二进制：$(ls /usr/local/bin/containerd 2>/dev/null || echo 无)"
+        echo "/etc/kubernetes：$(ls -d /etc/kubernetes 2>/dev/null || echo 无)"
+        echo "/var/lib/kubelet：$(ls -d /var/lib/kubelet 2>/dev/null || echo 无)"
+        echo "/var/lib/etcd：$(ls -d /var/lib/etcd 2>/dev/null || echo 无)"
+        echo "/var/lib/containerd：$(ls -d /var/lib/containerd 2>/dev/null || echo 无)"
+        echo "/opt/cni：$(ls -d /opt/cni 2>/dev/null || echo 无)"
+        echo "CNI 网卡：$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^(cali|tunl0|vxlan\.calico|flannel|cni0)' | tr '\n' ' ' || true)"
+        echo "swap：$(free -m | awk '/Swap/{print $2}') MB"
+        echo "SELinux 配置：$(grep '^SELINUX=' /etc/selinux/config 2>/dev/null || echo 无)"
+        echo "中转目录 {{ download_dir }}：$(ls -d {{ download_dir }} 2>/dev/null || echo 无)"
+      register: after_state
+      changed_when: false
+      failed_when: false
+
+    - name: 显示卸载后现状
+      ansible.builtin.debug:
+        msg: "{{ after_state.stdout_lines | default(['(未采集到输出)']) }}"
+
+    - name: 残留检查（关键项必须已全部消失，否则本节点判定为卸载失败）
+      ansible.builtin.shell: |
+        bad=""
+        for p in /usr/local/bin/containerd /usr/local/bin/ctr /usr/local/sbin/runc \
+                 /usr/local/bin/nerdctl /usr/local/bin/buildkitd \
+                 /etc/containerd /etc/crictl.yaml /opt/cni /usr/local/libexec/cni \
+                 /etc/kubernetes /var/lib/kubelet /var/lib/etcd /var/lib/containerd \
+                 /etc/cni/net.d \
+                 /usr/lib/systemd/system/containerd.service \
+                 /usr/local/lib/systemd/system/containerd.service \
+                 /usr/local/lib/systemd/system/buildkit.service \
+                 /usr/local/lib/systemd/system/stargz-snapshotter.service \
+                 /usr/local/lib/systemd/system/kubelet.service ; do
+          [ -e "$p" ] && bad="$bad $p"
+        done
+        for c in kubeadm kubectl kubelet; do
+          if command -v "$c" >/dev/null 2>&1; then bad="$bad $(command -v "$c")"; fi
+        done
+        # systemctl cat 是语义检查：systemd 是否还认这个单元（四个搜索路径里任一有文件都会命中）。
+        # 命中时把实际来源文件打印出来，避免"删了 /usr/lib 那份却仍被解析"这类问题无从定位。
+        # buildkit / stargz-snapshotter 来自 nerdctl-full 的 lib/systemd/system/，
+        # 02 解压到 /usr/local 后落在 /usr/local/lib/systemd/system（搜索路径内、优先级高于 /usr/lib）。
+        for s in kubelet containerd buildkit stargz-snapshotter; do
+          if systemctl cat "$s.service" >/dev/null 2>&1; then
+            bad="$bad ${s}.service"
+            echo "  ${s}.service 仍可被 systemd 解析，来源文件：" >&2
+            systemctl cat "$s.service" 2>/dev/null | grep -E '^# ' | sed 's/^/    /' >&2 || true
+          fi
+        done
+        if [ -n "$bad" ]; then
+          echo "===== 卸载后仍残留以下内容 =====" >&2
+          printf '%s\n' $bad | sed 's/^/  /' >&2
+          exit 1
+        fi
+        echo "关键项已全部清除"
+      register: residue_check
+      changed_when: false
+      failed_when: residue_check.rc != 0
+
+    - name: 卸载完成提示（本节点）
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} 已卸载完成。主机名与系统时间无法撤销（原始值无记录），
+          SELinux 配置已写回 {{ uninstall_selinux_mode }}（需重启节点才彻底生效）。

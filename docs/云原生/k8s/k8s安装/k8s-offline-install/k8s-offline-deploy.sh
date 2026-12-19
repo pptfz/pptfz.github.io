@@ -4,6 +4,7 @@ set -Eeuo pipefail
 shopt -s nullglob
 
 DEPLOY=false
+UNINSTALL=false
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 WORK_DIR=""
 ARCHIVE_DIR=""
@@ -18,10 +19,52 @@ PACKAGE_TARGET=""
 K8S_MINOR=""
 PACKAGE_ARCH=""
 PAUSE_VERSION=""
+# 本次运行是否刚从整合包同步出 inventory.ini 模板（用于跳过首次执行的覆盖确认误报）
+INVENTORY_FROM_BUNDLE=false
 
 log() { printf '\n>>> %s\n' "$*"; }
 warn() { printf '\n警告：%s\n' "$*" >&2; }
 die() { printf '\n错误：%s\n' "$*" >&2; exit 1; }
+
+# warn_clock_skew 本机时钟慢于压缩包内 mtime 时给出一次性提醒（根因比刷屏警告重要）。
+warn_clock_skew() {
+  local seconds="$1" days
+  days=$((seconds / 86400))
+  printf '\n警告：检测到本机系统时间早于压缩包内文件时间戳，最大相差约 %s 秒（约 %s 天）\n' "$seconds" "$days" >&2
+  printf '>>> 这通常说明本机时钟不准。kubeadm 签发的证书默认有效期 1 年，时钟偏差过大会导致\n' >&2
+  printf '>>> 证书"尚未生效/已过期"、etcd 租约与 token 校验异常，集群可能起不来。\n' >&2
+  printf '>>> 建议先校时再继续部署：timedatectl set-ntp true\n' >&2
+  printf '>>> 离线环境手动设置：timedatectl set-time "YYYY-MM-DD HH:MM:SS"（或 chronyc makestep）\n' >&2
+}
+
+# tar_extract 解压并捕获 stderr：过滤逐文件的 "is N s in the future" 刷屏，
+# 汇总成一条时钟偏差警告；其余真实错误原样输出，退出码保持不变。
+tar_extract() {
+  local archive="$1" dest="$2" err_file rc=0 max_skew=0 line skew
+  err_file="$(mktemp)"
+  tar -xzf "$archive" -C "$dest" 2>"$err_file" || rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+      *"in the future"*)
+        skew="${line##* is }"
+        skew="${skew%% s in the future}"
+        skew="${skew%%.*}"
+        [[ "$skew" =~ ^[0-9]+$ ]] || skew=0
+        if ((skew > max_skew)); then
+          max_skew="$skew"
+        fi
+        ;;
+      *)
+        printf '%s\n' "$line" >&2
+        ;;
+    esac
+  done <"$err_file"
+  rm -f "$err_file"
+  if ((max_skew > 0)); then
+    warn_clock_skew "$max_skew"
+  fi
+  return "$rc"
+}
 
 # 分隔线用加粗突出（管道中运行时自动关闭颜色避免乱码）
 if [[ -t 1 ]]; then
@@ -49,12 +92,213 @@ confirm_overwrite() {
   done
 }
 
+# ==================== 离线时钟校正 ====================
+# 内网机器没有 NTP 可用，时钟常常停在错误时间。kubeadm 签发的证书默认有效期 1 年，
+# 时钟偏差过大会导致证书“尚未生效/已过期”、etcd 租约与 token 校验异常，集群起不来。
+# 参考时间取离线包自身（打包/上传时保留的 mtime），无需联网即可判断本机时钟是否偏慢。
+# 可用环境变量：
+#   K8S_OFFLINE_SKIP_TIME_SYNC=1     完全跳过时钟校正与节点一致性检查
+#   K8S_OFFLINE_CLOCK_TOLERANCE=秒   允许偏差，默认 60
+CLOCK_TOLERANCE="${K8S_OFFLINE_CLOCK_TOLERANCE:-60}"
+CLOCK_SYNC_DONE=false
+
+# file_mtime 输出文件 mtime 的秒级时间戳（兼容 GNU stat 与 BSD/macOS stat），失败输出 0。
+file_mtime() {
+  local f="$1" ts
+  ts="$(stat -c %Y "$f" 2>/dev/null)" || ts="$(stat -f %m "$f" 2>/dev/null)" || ts=0
+  [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+  printf '%s' "$ts"
+}
+
+# fmt_epoch 把秒级时间戳格式化为 "YYYY-MM-DD HH:MM:SS"（兼容 GNU date -d 与 BSD date -r）。
+fmt_epoch() {
+  local ts="$1" out
+  out="$(date -d "@$ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+    || out="$(date -r "$ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+    || out="$ts"
+  printf '%s' "$out"
+}
+
+# reference_time 输出参考时间戳：离线包、部署脚本、已解压 offline-packages.yaml 的 mtime 最大值。
+reference_time() {
+  local newest=0 ts f
+  local candidates=(
+    "$SCRIPT_DIR"/k8s-offline-deploy.sh
+    "$SCRIPT_DIR"/k8s-offline-*.tar.gz
+    "$SCRIPT_DIR"/archives/*/k8s-offline-*.tar.gz
+    "$PWD"/k8s-offline-*.tar.gz
+    "$PWD"/archives/*/k8s-offline-*.tar.gz
+    "${WORK_DIR:-/nonexistent}"/k8s-offline-*.tar.gz
+    "${WORK_DIR:-/nonexistent}/k8s-offline-deploy.sh"
+    "${RESOURCE_DIR:-/nonexistent}/offline-packages.yaml"
+  )
+  for f in "${candidates[@]}"; do
+    [[ -e "$f" ]] || continue
+    ts="$(file_mtime "$f")"
+    if ((ts > newest)); then
+      newest="$ts"
+    fi
+  done
+  printf '%s' "$newest"
+}
+
+# set_system_time 设置本机时间：优先 systemd-timedated，回退 date -s；
+# 离线环境下 NTP 本来同步不到，先关掉避免时间被错误源拉回。
+# 返回非 0 表示没有权限或设置失败（调用方负责提示）。
+set_system_time() {
+  local target="$1" human
+  human="$(fmt_epoch "$target")"
+  [[ -n "$human" ]] || return 1
+  if ((EUID == 0)); then
+    if command -v timedatectl >/dev/null 2>&1; then
+      timedatectl set-ntp false >/dev/null 2>&1 || true
+      timedatectl set-time "$human" >/dev/null 2>&1 && return 0
+    fi
+    date -s "$human" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  command -v sudo >/dev/null 2>&1 || return 1
+  if command -v timedatectl >/dev/null 2>&1; then
+    sudo timedatectl set-ntp false >/dev/null 2>&1 || true
+    sudo timedatectl set-time "$human" >/dev/null 2>&1 && return 0
+  fi
+  sudo date -s "$human" >/dev/null 2>&1
+}
+
+# ensure_clock 检查并校正控制机时钟：偏慢超过容忍值时提示并校正
+# （交互终端询问；非交互且偏差 ≥1 天时自动校正，偏差不足 1 天只警告不擅自改时间）。
+ensure_clock() {
+  if [[ "${K8S_OFFLINE_SKIP_TIME_SYNC:-}" == "1" ]]; then
+    log "已按 K8S_OFFLINE_SKIP_TIME_SYNC=1 跳过时钟校正"
+    return
+  fi
+  local ref now diff human_ref answer
+  ref="$(reference_time)"
+  if ! [[ "$ref" =~ ^[0-9]+$ ]] || ((ref == 0)); then
+    warn "无法从离线包确定参考时间，跳过控制机时钟检查"
+    return
+  fi
+  now="$(date +%s)"
+  diff=$((ref - now))
+  if ((diff < 0)); then
+    diff=0
+  fi
+  if ((diff <= CLOCK_TOLERANCE)); then
+    log "控制机时钟正常（与离线包时间戳相差 ${diff} 秒）"
+    CLOCK_SYNC_DONE=true
+    return
+  fi
+
+  human_ref="$(fmt_epoch "$ref")"
+  warn "控制机时钟偏慢：当前 $(date '+%Y-%m-%d %H:%M:%S')，离线包时间戳 ${human_ref}，相差 $((diff / 86400)) 天 $(((diff % 86400) / 3600)) 小时"
+  printf '>>> 离线环境没有 NTP，kubeadm 证书（默认 1 年有效期）在时钟偏差过大时会“尚未生效/已过期”。\n' >&2
+
+  answer="y"
+  if [[ -t 0 ]]; then
+    printf '是否把控制机时间校正为离线包时间戳 %s？[Y/n]: ' "$human_ref" >&2
+    IFS= read -r answer || answer="n"
+    case "$answer" in
+      ""|[yY]|[yY][eE][sS]) answer="y" ;;
+      *) answer="n" ;;
+    esac
+  elif ((diff < 86400)); then
+    answer="n"
+  fi
+
+  if [[ "$answer" != "y" ]]; then
+    warn "已跳过控制机时间校正；若后续 kubeadm 报证书“尚未生效/已过期”，请手动执行：timedatectl set-time \"${human_ref}\""
+    return
+  fi
+
+  if ! set_system_time "$ref"; then
+    die "校正控制机时间失败（需要 root 或 sudo）。请手动执行：timedatectl set-time \"${human_ref}\" 或 date -s \"${human_ref}\"，再重跑本脚本"
+  fi
+  now="$(date +%s)"
+  if ((ref - now > CLOCK_TOLERANCE)); then
+    die "时间校正后仍比离线包时间戳慢 $((ref - now)) 秒，请检查是否有 NTP/chrony 在回拨时间（可执行 timedatectl set-ntp false 后重试）"
+  fi
+  log "控制机时间已校正为 $(date '+%Y-%m-%d %H:%M:%S')"
+  CLOCK_SYNC_DONE=true
+}
+
+# check_node_clocks 部署前校验各节点时钟与控制机一致；偏差超限的节点统一校正为控制机时间。
+# 节点间时钟不一致会导致 etcd 租约、TLS 证书校验与 token 校验异常。
+check_node_clocks() {
+  if [[ "${K8S_OFFLINE_SKIP_TIME_SYNC:-}" == "1" ]]; then
+    log "已按 K8S_OFFLINE_SKIP_TIME_SYNC=1 跳过节点时钟一致性检查"
+    return
+  fi
+  log "检查各节点时钟与控制机的一致性（允许偏差 ${CLOCK_TOLERANCE} 秒）"
+  local out now line host ts skew answer target_human limit attempt
+  local re='^([^[:space:]|]+)[[:space:]]*\|[[:space:]]*(CHANGED|SUCCESS|OK)[^|]*\|[[:space:]]*rc=0[[:space:]]*\|[[:space:]]*([0-9]+)'
+  local bad_hosts=()
+  now="$(date +%s)"
+  for attempt in 1 2; do
+    bad_hosts=()
+    if ! out="$(run_ansible ansible all -i inventory.ini -m shell -a 'date +%s' -o 2>&1)"; then
+      warn "采集节点时间失败，跳过时钟一致性检查：${out}"
+      return
+    fi
+    while IFS= read -r line; do
+      [[ "$line" =~ $re ]] || continue
+      host="${BASH_REMATCH[1]}"
+      ts="${BASH_REMATCH[3]}"
+      skew=$((ts - now))
+      if ((skew < 0)); then
+        skew=$((-skew))
+      fi
+      if ((skew > CLOCK_TOLERANCE)); then
+        printf '    %s 偏差 %s 秒（节点时间 %s）\n' "$host" "$skew" "$(fmt_epoch "$ts")" >&2
+        bad_hosts+=("$host")
+      fi
+    done <<<"$out"
+
+    if ((${#bad_hosts[@]} == 0)); then
+      break
+    fi
+    if ((attempt == 2)); then
+      break
+    fi
+
+    warn "发现 ${#bad_hosts[@]} 个节点时钟与控制机不一致：${bad_hosts[*]}"
+    answer="y"
+    if [[ -t 0 ]]; then
+      printf '是否把这些节点时间统一校正为控制机时间 %s？[Y/n]: ' "$(date '+%Y-%m-%d %H:%M:%S')" >&2
+      IFS= read -r answer || answer="n"
+      case "$answer" in
+        ""|[yY]|[yY][eE][sS]) answer="y" ;;
+        *) answer="n" ;;
+      esac
+    fi
+    if [[ "$answer" != "y" ]]; then
+      warn "已跳过节点时间校正；节点间时钟不一致可能导致 etcd/TLS 异常"
+      return
+    fi
+
+    target_human="$(date '+%Y-%m-%d %H:%M:%S')"
+    limit="$(IFS=,; printf '%s' "${bad_hosts[*]}")"
+    log "统一校正节点时间：${limit}"
+    if ! run_ansible ansible "$limit" -i inventory.ini -m shell -a "date -s '${target_human}'" -b 2>&1 | sed 's/^/    /'; then
+      warn "自动校正失败（需要节点 root 权限或 become）。请手动在对应节点执行：date -s \"${target_human}\""
+    fi
+    sleep 1
+    now="$(date +%s)"
+  done
+
+  if ((${#bad_hosts[@]} > 0)); then
+    die "以下节点时钟仍与控制机不一致（超过 ${CLOCK_TOLERANCE} 秒）：${bad_hosts[*]}
+请先手动校时（在对应节点执行 date -s \"$(date '+%Y-%m-%d %H:%M:%S')\"），或设置 K8S_OFFLINE_SKIP_TIME_SYNC=1 跳过本检查后继续"
+  fi
+  log "所有节点时钟与控制机一致"
+}
+
 usage() {
   cat <<'EOF'
 用法：
-  bash k8s-offline-deploy.sh           准备资源、离线安装 Ansible、生成机器清单模板
-  bash k8s-offline-deploy.sh --deploy  检查配置并执行 Ansible 部署
-  bash k8s-offline-deploy.sh -h        显示本帮助
+  bash k8s-offline-deploy.sh             准备资源、离线安装 Ansible、生成机器清单模板
+  bash k8s-offline-deploy.sh --deploy    检查配置并执行 Ansible 部署
+  bash k8s-offline-deploy.sh --uninstall 完全卸载：撤销部署做过的全部操作
+  bash k8s-offline-deploy.sh -h          显示本帮助
 
 典型流程：
   1. 上传三个文件到服务器同一目录：整合包 k8s-offline-bundle-*.tar.gz、
@@ -69,6 +313,22 @@ usage() {
      SSH 连通性检查 → playbook 语法检查 → 执行 ansible-playbook
   6. 部署完成后在 master 节点执行 kubectl get nodes -o wide 验证
 
+完全卸载（不恢复虚拟机快照的前提下重新验证一次完整安装）：
+  bash k8s-offline-deploy.sh --uninstall
+  前置条件：把含卸载功能的整合包、本脚本放在同一目录（覆盖旧文件），.sha256 可选；
+  部署目录里保留部署时用的 inventory.ini（卸载靠它定位节点，不会被模板覆盖）。
+  执行时只从整合包读取部署脚本与 playbook（跳过约 1GB 的安装包与镜像包，不做 sha256 校验）。
+  全程无交互确认：不覆盖 k8s-pkgs、不重新生成 inventory.ini、不校正任何时钟。
+  会移除 k8s 三件套、containerd、runc、nerdctl、buildkit、CNI 插件及其数据目录，
+  还原 /etc/hosts、/etc/fstab 的 swap 行、SELinux 配置、内核模块与 sysctl 配置、
+  /root/.kube、/root/.bashrc 中的 kubectl 补全块，并删除节点上的安装包中转目录。
+  卸载可重复执行；每台节点最后会做一次残留检查，未清干净会明确报出残留项。
+  行为开关在 group_vars/all.yml：
+    uninstall_remove_system_pkgs  是否连同离线包安装的系统包一起卸载（默认 false）
+    uninstall_selinux_mode        /etc/selinux/config 写回什么值（默认 enforcing）
+    uninstall_restore_firewall    是否恢复 firewalld / ufw（默认 false，避免切断 Ansible 连接）
+  无法撤销的三项：主机名、系统时间、SELinux 运行态（配置已写回，需重启才彻底生效）。
+
 重复执行说明（两种模式均支持）：
   重跑时自动检测已完成步骤并跳过：k8s-pkgs/ 已就位且版本一致时跳过解压
   （秒级），venv 已就位时跳过 Ansible 安装。首次运行或版本不一致走完整流程。
@@ -82,6 +342,12 @@ usage() {
 
 可选环境变量：
   K8S_OFFLINE_DIR=/实际目录  显式指定部署目录，跳过其他位置的自动查找。
+  K8S_OFFLINE_SKIP_TIME_SYNC=1     跳过时钟校正与节点时钟一致性检查（不建议）
+  K8S_OFFLINE_CLOCK_TOLERANCE=秒   时钟允许偏差，默认 60
+
+离线时钟说明：
+  内网机器没有 NTP，本脚本以离线包自身时间戳为参考校正控制机时间，
+  并在 --deploy 前统一各节点时间；偏差过大会导致 kubeadm 证书异常。
 EOF
 }
 
@@ -98,11 +364,16 @@ trap cleanup EXIT
 while (($#)); do
   case "$1" in
     --deploy) DEPLOY=true ;;
+    --uninstall) UNINSTALL=true ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "不支持参数：$1" ;;
   esac
   shift
 done
+
+if [[ "$DEPLOY" == true && "$UNINSTALL" == true ]]; then
+  die "--deploy 与 --uninstall 不能同时指定：先卸载再部署请分两次执行"
+fi
 
 # 在同一候选目录中配对安装包和镜像包，避免从不同版本目录各取一个。
 try_archive_dir() {
@@ -114,13 +385,19 @@ try_archive_dir() {
   PACKAGE_ARCHIVE=""
   IMAGE_ARCHIVE=""
   BUNDLE_ARCHIVE=""
-  if ((${#packages[@]} == 1 && ${#images[@]} == 1)); then
-    PACKAGE_ARCHIVE="${packages[0]}"
-    IMAGE_ARCHIVE="${images[0]}"
+  # 整合包优先：bundle 内嵌【本次打包时的最新 playbook 与部署脚本】，而单包不含这两样。
+  # 若目录里同时存在整合包和两个单包却优先用单包，prepare_bundle 会被跳过，
+  # 结果是资源是新的、playbook 却是部署目录里的旧版（历史上正是这样踩过坑）。
+  if ((${#bundles[@]} > 1)); then
+    die "$dir 中有多个整合包，请只保留本次要安装的版本"
   elif ((${#bundles[@]} == 1)); then
     BUNDLE_ARCHIVE="${bundles[0]}"
-  elif ((${#bundles[@]} > 1)); then
-    die "$dir 中有多个整合包，请只保留本次要安装的版本"
+    if ((${#packages[@]} || ${#images[@]})); then
+      log "检测到整合包与单包同时存在：优先使用整合包 $(basename -- "${bundles[0]}")（内含最新 playbook/部署脚本），同目录的单包本次忽略"
+    fi
+  elif ((${#packages[@]} == 1 && ${#images[@]} == 1)); then
+    PACKAGE_ARCHIVE="${packages[0]}"
+    IMAGE_ARCHIVE="${images[0]}"
   elif ((${#packages[@]} || ${#images[@]})); then
     local missing=""
     if ((${#packages[@]} == 1 && ${#images[@]} == 0)); then
@@ -229,7 +506,7 @@ prepare_bundle() {
   verify_checksum "$BUNDLE_ARCHIVE"
   log "从整合包读取内部安装包和镜像包（约 1GB，解压约需 1-5 分钟，请耐心等待）"
   BUNDLE_EXTRACT_DIR="$(mktemp -d "$WORK_DIR/k8s-bundle-tmp.XXXXXX")"
-  tar -xzf "$BUNDLE_ARCHIVE" -C "$BUNDLE_EXTRACT_DIR"
+  tar_extract "$BUNDLE_ARCHIVE" "$BUNDLE_EXTRACT_DIR"
   local packages=("$BUNDLE_EXTRACT_DIR"/k8s-offline-packages-*.tar.gz)
   local images=("$BUNDLE_EXTRACT_DIR"/k8s-accelerated-images-linux-*.tar.gz)
   ((${#packages[@]} == 1 && ${#images[@]} == 1)) || \
@@ -249,20 +526,61 @@ prepare_bundle() {
   fi
 }
 
+# prepare_bundle_playbook_only 只从整合包里取「部署脚本 + playbook」，卸载模式专用。
+#
+# 为什么不用 prepare_bundle：卸载全程不碰安装包与镜像包（PACKAGE_ARCHIVE / IMAGE_ARCHIVE
+# 只被 check_archives 与 extract_resources 读，卸载分支两者都不调用）。prepare_bundle 会把
+# 整个 1GB 整合包解到临时目录并做一次 sha256 全量校验，纯粹是白等：多写 1GB 磁盘、多占 1GB
+# 空间、多算一遍 1GB 的 sha256。
+#
+# 这里用 --exclude 跳过两个大包（安装包与镜像包），只解顶层的小文件。
+# 不用「按成员名匹配」是因为目录成员名带不带尾斜杠在不同 tar 实现下表现不一致，
+# 而 --exclude 在 GNU tar 与 bsdtar 上语义一致。
+# gzip 流不可随机寻址，所以仍需把整个压缩流读完（CPU 解压，不落盘）；
+# 省掉的是磁盘写入、临时空间与 sha256 那一遍。
+prepare_bundle_playbook_only() {
+  [[ -n "$BUNDLE_ARCHIVE" ]] || return 0
+  BUNDLE_EXTRACT_DIR="$(mktemp -d "$WORK_DIR/k8s-bundle-tmp.XXXXXX")"
+  log "仅从整合包读取部署脚本与 playbook（卸载不需要安装包与镜像包，跳过约 1GB 资源）"
+  local err_file rc=0
+  err_file="$(mktemp)"
+  tar --exclude='k8s-offline-packages-*' \
+      --exclude='k8s-accelerated-images-*' \
+      -xzf "$BUNDLE_ARCHIVE" -C "$BUNDLE_EXTRACT_DIR" 2>"$err_file" || rc=$?
+  rm -f "$err_file"
+  [[ -d "$BUNDLE_EXTRACT_DIR/playbook" ]] || \
+    die "整合包内没有 playbook/ 目录（tar 退出码 $rc）：这是不含卸载功能的旧版整合包，请重新上传最新整合包后再执行 --uninstall"
+  if [[ -f "$BUNDLE_EXTRACT_DIR/k8s-offline-deploy.sh" ]]; then
+    update_if_changed "$BUNDLE_EXTRACT_DIR/k8s-offline-deploy.sh" "$WORK_DIR/k8s-offline-deploy.sh"
+    chmod +x "$WORK_DIR/k8s-offline-deploy.sh" 2>/dev/null || true
+  fi
+  prepare_embedded_playbook
+}
+
 # prepare_embedded_playbook 把 bundle 内 playbook/ 同步到部署目录：
 # site.yml、plays/、group_vars/、ansible.cfg 有更新时自动替换（留备份）；
 # inventory.ini 只在缺失时提供模板（可能含用户手改的节点 IP，绝自动覆盖）。
 prepare_embedded_playbook() {
   local src="$BUNDLE_EXTRACT_DIR/playbook" item
   local copied=()
-  for item in site.yml plays group_vars ansible.cfg; do
+  for item in site.yml uninstall.yml plays group_vars ansible.cfg; do
     if [[ -e "$src/$item" ]]; then
       update_if_changed "$src/$item" "$WORK_DIR/$item"
       [[ -e "$WORK_DIR/$item" ]] && copied+=("$item")
     fi
   done
+  # 部署目录里若残留上次 bundle 解压留下的 playbook/ 子目录，一并更新为 bundle 内版本；
+  # 否则 --deploy 阶段的 check_playbook / 快速路径会用这个旧目录覆盖刚同步的新 playbook。
+  if [[ -d "$WORK_DIR/playbook" ]]; then
+    for item in site.yml uninstall.yml plays group_vars ansible.cfg; do
+      [[ -e "$src/$item" ]] || continue
+      update_if_changed "$src/$item" "$WORK_DIR/playbook/$item"
+    done
+  fi
   if [[ -f "$src/inventory.ini" && ! -f "$WORK_DIR/inventory.ini" ]]; then
     cp -- "$src/inventory.ini" "$WORK_DIR/inventory.ini"
+    # 标记：本次运行刚同步出模板，create_inventory 不再把它当"用户已有清单"弹覆盖确认
+    INVENTORY_FROM_BUNDLE=true
     # 模板里含 CHANGE_ME 标记，check_playbook 会强制用户先编辑
     if ! grep -q 'CHANGE_ME' "$WORK_DIR/inventory.ini"; then
       cat >> "$WORK_DIR/inventory.ini" <<'INVEOF'
@@ -271,7 +589,7 @@ INVEOF
     fi
     copied+=("inventory.ini")
   fi
-  ((${#copied[@]})) && log "已同步整合包内 playbook 到 $WORK_DIR：${copied[*]}"
+  ((${#copied[@]})) && log "已同步整合包内 playbook 到 ${WORK_DIR}：${copied[*]}"
 }
 
 check_archives() {
@@ -344,7 +662,7 @@ extract_resources() {
       replace=true
     else
       [[ -d "$RESOURCE_DIR" && -f "$RESOURCE_DIR/offline-packages.yaml" ]] || \
-        die "已保留 $RESOURCE_DIR，但它不是有效资源目录"
+        die "已保留 ${RESOURCE_DIR}，但它不是有效资源目录"
       grep -Fqx "kubernetes_version: $K8S_VERSION" "$RESOURCE_DIR/offline-packages.yaml" || \
         die "已保留旧资源，但其版本与本次压缩包不一致；请重新执行并选择 y 覆盖"
       validate_resources "$RESOURCE_DIR"
@@ -353,12 +671,12 @@ extract_resources() {
     fi
   fi
 
-  log "解压两类离线资源到 $RESOURCE_DIR（大包解压约需 1-5 分钟，请耐心等待）"
+  log "解压两类离线资源到 ${RESOURCE_DIR}（大包解压约需 1-5 分钟，请耐心等待）"
   STAGING_DIR="$(mktemp -d "$WORK_DIR/k8s-pkgs-tmp.XXXXXX")"
   log "正在解压系统安装包（$(basename -- "$PACKAGE_ARCHIVE")）..."
-  tar -xzf "$PACKAGE_ARCHIVE" -C "$STAGING_DIR"
+  tar_extract "$PACKAGE_ARCHIVE" "$STAGING_DIR"
   log "正在解压镜像包（$(basename -- "$IMAGE_ARCHIVE")）..."
-  tar -xzf "$IMAGE_ARCHIVE" -C "$STAGING_DIR"
+  tar_extract "$IMAGE_ARCHIVE" "$STAGING_DIR"
   validate_resources "$STAGING_DIR"
 
   if [[ "$replace" == true ]]; then
@@ -421,7 +739,7 @@ ensure_ansible_command() {
       log "使用系统已安装的 Ansible：$(ansible --version | awk 'NR==1{print}')"
       return
     fi
-    log "系统 Ansible 版本过低（要求 >= $ANSIBLE_MIN_MAJOR.$ANSIBLE_MIN_MINOR），改用安装包内 wheel 离线安装到虚拟环境"
+    log "系统 Ansible 版本过低（要求 >= $ANSIBLE_MIN_MAJOR.${ANSIBLE_MIN_MINOR}），改用安装包内 wheel 离线安装到虚拟环境"
   elif [[ -x "$ANSIBLE_VENV/bin/ansible" && -x "$ANSIBLE_VENV/bin/ansible-playbook" ]]; then
     if ansible_version_ok "$ANSIBLE_VENV/bin/ansible"; then
       ANSIBLE_BIN="$ANSIBLE_VENV/bin/"
@@ -431,7 +749,7 @@ ensure_ansible_command() {
   fi
 
   local wheel_dir="$RESOURCE_DIR/ansible-pip-pkgs"
-  [[ -d "$wheel_dir" ]] || die "未安装可用 Ansible，且安装包中缺少 $wheel_dir（wheel 离线包）"
+  [[ -d "$wheel_dir" ]] || die "未安装可用 Ansible，且安装包中缺少 ${wheel_dir}（wheel 离线包）"
   command -v python3 >/dev/null 2>&1 || die "离线安装 Ansible 需要 python3，请先安装"
   python3 -m venv --help >/dev/null 2>&1 || die "python3 缺少 venv 模块（RHEL 需 python3-devel 所在组件或系统提供 python3-venv 能力）"
 
@@ -469,6 +787,11 @@ create_inventory() {
   local backup=""
   if [[ -e "$inventory" ]]; then
     [[ -f "$inventory" ]] || die "$inventory 已存在且不是普通文件，请先处理"
+    # 本次运行刚从整合包同步出模板：不是用户手改的清单，直接使用，不再弹覆盖确认
+    if [[ "$INVENTORY_FROM_BUNDLE" == true ]]; then
+      log "使用整合包内的机器清单模板：${inventory}（本次刚同步，跳过覆盖确认）"
+      return
+    fi
     if ! confirm_overwrite "$inventory"; then
       log "保留现有机器清单：$inventory"
       return
@@ -503,8 +826,11 @@ EOF
 check_playbook() {
   local path
   # 用户手工解压 bundle 时 playbook/ 以子目录形式存在：同步到部署目录（有更新自动替换）
-  if [[ -d "$WORK_DIR/playbook" ]]; then
-    for path in site.yml plays group_vars ansible.cfg; do
+  # 卸载模式跳过这一步：卸载走的是完整流程，prepare_embedded_playbook 已把整合包内最新
+  # playbook 同步到部署目录**和** playbook/ 子目录；若子目录是上一版 bundle 留下的旧文件，
+  # 这里再反向同步会把刚同步好的 plays/（含 99-uninstall.yml）覆盖回旧版，导致卸载漏项。
+  if [[ -d "$WORK_DIR/playbook" && "$UNINSTALL" != true ]]; then
+    for path in site.yml uninstall.yml plays group_vars ansible.cfg; do
       update_if_changed "$WORK_DIR/playbook/$path" "$WORK_DIR/$path"
     done
     log "已把 playbook/ 内容同步到部署目录"
@@ -537,7 +863,7 @@ PAEOF
        grep -rq 'deploy_root' "$WORK_DIR/plays/"; then
       log "旧版 playbook 已自动修复完成（原文件备份：$(basename -- "$pb_backup")）"
     else
-      die "playbook 自动修复失败，请手动更新 plays/*.yml 和 group_vars/all.yml（备份在 $pb_backup）"
+      die "playbook 自动修复失败，请手动更新 plays/*.yml 和 group_vars/all.yml（备份在 ${pb_backup}）"
     fi
   fi
   # 只检查非注释行：模板说明注释本身含 CHANGE_ME 字样，不能误伤已编辑的清单
@@ -608,7 +934,7 @@ ${BOLD}════════════════════════�
   第一步【准备】已完成，本次脚本做了这些事：
     ✔ SHA256 校验通过
     ✔ 整合包已解压（内部安装包 + 镜像包 + playbook 已就位）
-    ✔ 离线资源已解压到 k8s-pkgs/（Kubernetes $K8S_VERSION）
+    ✔ 离线资源已解压到 k8s-pkgs/（Kubernetes ${K8S_VERSION}）
     ✔ Ansible 已离线安装到 k8s-ansible-venv/
     ✔ 机器清单模板已生成
 ${BOLD}═══════════════════════════════════════════════════════════════════${RESET}
@@ -657,22 +983,53 @@ resume_deploy_fast_path() {
   # playbook 允许以 bundle 解压出的子目录形式存在（快速路径内就地同步更新）
   local item
   if [[ -d "$WORK_DIR/playbook" ]]; then
-    for item in site.yml plays group_vars ansible.cfg; do
+    for item in site.yml uninstall.yml plays group_vars ansible.cfg; do
       update_if_changed "$WORK_DIR/playbook/$item" "$WORK_DIR/$item"
     done
     log "已把 playbook/ 内容同步到部署目录"
   fi
   [[ -f "$WORK_DIR/site.yml" && -d "$WORK_DIR/plays" && -f "$WORK_DIR/group_vars/all.yml" ]] || return 1
   if [[ "$DEPLOY" == true ]]; then
-    log "检测到资源与配置已就绪（$bundle_ver），跳过解包直接进入部署检查"
+    log "检测到资源与配置已就绪（${bundle_ver}），跳过解包直接进入部署检查"
   else
-    log "检测到资源与配置已就绪（$bundle_ver），跳过已完成的步骤：解压整合包、解压安装包/镜像包、Ansible 安装、清单模板"
+    log "检测到资源与配置已就绪（${bundle_ver}），跳过已完成的步骤：解压整合包、解压安装包/镜像包、Ansible 安装、清单模板"
     log "如需强制重新解压：删除 $pkgs_dir 目录后重跑本脚本"
   fi
   return 0
 }
 
-if resume_deploy_fast_path; then
+# 卸载不需要校正控制机时钟（ensure_clock 可能弹交互确认，且会改动本机时间），
+# 也不需要校正节点时钟（check_node_clocks 只在 --deploy 分支调用）。
+if [[ "$UNINSTALL" != true ]]; then
+  ensure_clock
+fi
+
+if [[ "$UNINSTALL" == true ]]; then
+  # ---------- 卸载专用准备流程 ----------
+  # 卸载只需要三样东西：含 uninstall.yml 的最新 playbook、可用的 Ansible、现有的 inventory.ini。
+  #
+  # 与 --deploy 的准备流程相比，卸载刻意**跳过**四步：
+  #   1. extract_resources —— 卸载不碰资源包，跳过它就不会弹「是否覆盖 k8s-pkgs」的交互确认；
+  #   2. create_inventory  —— 现有 inventory.ini 是用户手改的节点列表，不能被模板覆盖，也不该弹确认；
+  #   3. verify_checksum / check_archives —— 校验的是资源包内容，与卸载无关（整合包自身也不校验：
+  #      playbook 解不出来时下面的 die 会直接报错，不需要先花一遍 1GB 的 sha256）；
+  #   4. ensure_clock / check_node_clocks —— 卸载不校正任何时钟。
+  # 结论：卸载全程没有任何交互确认，不会改动控制机时间，不会覆盖 inventory.ini 与 k8s-pkgs。
+  #
+  # 一律从新上传的整合包同步 playbook，不走快速路径：
+  #   快速路径只同步部署目录里已存在的 playbook/ 子目录，不会从新上传的整合包取 playbook，
+  #   用旧 playbook 卸载会漏项；确定性比省下的几分钟解压时间重要。
+  # 但只解顶层两项（部署脚本 + playbook/），不解 1GB 的安装包与镜像包：
+  #   卸载全程不读 PACKAGE_ARCHIVE / IMAGE_ARCHIVE（check_archives、extract_resources
+  #   都只在 --deploy 分支调用），整包解压是白等。
+  log "卸载模式：从整合包同步最新 playbook（含 uninstall.yml）"
+  locate_archives
+  prepare_bundle_playbook_only
+  # RESOURCE_DIR 只给 install_ansible 兜底用（venv 缺失时才需要离线 wheel 包）；
+  # 部署时建好的虚拟环境存在时，install_ansible 直接复用，不会读这里。
+  RESOURCE_DIR="$WORK_DIR/k8s-pkgs"
+  install_ansible
+elif resume_deploy_fast_path; then
   RESOURCE_DIR="$WORK_DIR/k8s-pkgs"
   K8S_VERSION="$(awk -F': ' '/^kubernetes_version:/{print $2; exit}' "$RESOURCE_DIR/offline-packages.yaml")"
   PACKAGE_TARGET="$(awk -F': ' '/^target:/{print $2; exit}' "$RESOURCE_DIR/offline-packages.yaml")"
@@ -696,16 +1053,40 @@ else
   create_inventory
 fi
 
-if [[ "$DEPLOY" != true ]]; then
+if [[ "$DEPLOY" != true && "$UNINSTALL" != true ]]; then
   print_next_steps
   exit 0
 fi
 
 check_playbook
+
+# ---------- 完全卸载分支 ----------
+# 不做 check_group_vars（版本核对与卸载无关，且版本不一致时不该拦住清理），
+# 不做 check_node_clocks（卸载不需要校正节点时间）。
+if [[ "$UNINSTALL" == true ]]; then
+  [[ -f "$WORK_DIR/uninstall.yml" ]] || \
+    die "缺少 ${WORK_DIR}/uninstall.yml。部署目录里没有卸载 playbook：请确认上传的是含卸载功能的整合包，并与本脚本放在同一目录后重新执行 --uninstall"
+  [[ -f "$WORK_DIR/inventory.ini" ]] || \
+    die "缺少 ${WORK_DIR}/inventory.ini。卸载需要用它定位节点；请把部署时用的 inventory.ini 放回部署目录（不要用模板，模板里的 IP 是示例值）"
+  cd -- "$WORK_DIR"
+  log "检查控制机到所有节点的 SSH/Ansible 连通性"
+  run_ansible ansible all -i inventory.ini -m ping
+  log "检查卸载 playbook 语法"
+  run_ansible ansible-playbook -i inventory.ini uninstall.yml --syntax-check
+  warn "即将完全卸载：移除 k8s 三件套、containerd、runc、nerdctl、buildkit、CNI 插件及其全部数据目录"
+  warn "并还原 /etc/hosts、/etc/fstab 的 swap 行、SELinux 配置、内核模块与 sysctl 配置、/root/.kube、/root/.bashrc 里的 kubectl 补全块"
+  warn "该操作不可逆。主机名与系统时间无法撤销；SELinux 配置写回后需重启节点才彻底生效"
+  log "开始执行完全卸载"
+  run_ansible ansible-playbook -i inventory.ini uninstall.yml
+  log "卸载 playbook 执行完成。请查看上方各节点的「卸载后现状」与「残留检查」结论；PLAY RECAP 中 failed 的节点表示仍有残留项未清干净"
+  exit 0
+fi
+
 check_group_vars
 cd -- "$WORK_DIR"
 log "检查控制机到所有节点的 SSH/Ansible 连通性"
 run_ansible ansible all -i inventory.ini -m ping
+check_node_clocks
 log "检查 playbook 语法"
 run_ansible ansible-playbook -i inventory.ini site.yml --syntax-check
 log "开始执行 Kubernetes 完全离线部署"

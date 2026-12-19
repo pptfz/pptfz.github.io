@@ -8,6 +8,69 @@
   any_errors_fatal: true    # 任何一个节点失败，立即中止整个部署
   become: true
   tasks:
+    # ---------- 1.0 离线 | 节点时钟与控制机对齐（离线环境无 NTP，必须最先做）----------
+    # kubeadm 证书默认 1 年有效期，时钟偏差过大会导致证书"尚未生效/已过期"、
+    # rpm/dnf 报 "No binding signature at time"，集群起不来。
+    # 控制机时间用 lookup('pipe') 在模板渲染阶段取，每个 host 各自求值，
+    # 不依赖 run_once 的结果广播（策略实现细节，一旦失效就是 undefined variable）。
+    - name: 离线 | 关闭 NTP/chrony 自动同步（防止手动校正后的时间被拉回）
+      ansible.builtin.shell: |
+        timedatectl set-ntp false >/dev/null 2>&1 || true
+        systemctl stop chronyd >/dev/null 2>&1 || systemctl stop chrony >/dev/null 2>&1 || true
+        systemctl disable chronyd >/dev/null 2>&1 || systemctl disable chrony >/dev/null 2>&1 || true
+      changed_when: false
+      failed_when: false
+      when: offline_mode | bool
+
+    - name: 离线 | 校正节点时间（未入群节点偏差超过 60 秒才修改；已入群节点一律不动）
+      # 重复执行的关键：已加入集群的节点（存在 /etc/kubernetes/kubelet.conf）**不校正时间**。
+      # 集群已经在运行，跳变系统时间会让 apiserver/kubelet 的证书有效期校验、token 有效期、
+      # 日志时间戳全部错乱，风险远大于"偏差几十秒"。这类节点只打印偏差，不做任何修改。
+      ansible.builtin.shell: |
+        target="{{ lookup('pipe', 'date +%s') }}"
+        now="$(date +%s)"
+        if [ "$target" -gt "$now" ]; then diff=$((target - now)); else diff=$((now - target)); fi
+        if [ -f /etc/kubernetes/kubelet.conf ]; then
+          echo "节点已加入集群，跳过时间校正（当前与控制机偏差 ${diff} 秒，避免跳变影响运行中的集群）"
+          exit 0
+        fi
+        if [ "$diff" -gt 60 ]; then
+          human="$(date -d "@$target" '+%Y-%m-%d %H:%M:%S')"
+          if ! timedatectl set-time "$human" >/dev/null 2>&1; then
+            date -s "$human" >/dev/null 2>&1
+          fi
+          echo "已校正为 ${human}（原偏差 ${diff} 秒）"
+        else
+          echo "时间正常（偏差 ${diff} 秒）"
+        fi
+      register: node_clock_fix
+      changed_when: "'已校正' in node_clock_fix.stdout"
+      when: offline_mode | bool
+
+    - name: 离线 | 校验节点时间已与控制机对齐（未入群节点偏差 >120 秒直接失败；已入群节点仅提示）
+      # 离线环境节点没有 NTP，跑久了必然漂移。如果对已入群节点也做 120 秒硬校验，
+      # "集群跑一段时间后重跑 playbook" 会因为时间漂移直接失败——这是典型的重复执行坑。
+      # 已入群节点只提示偏差与人工处置方式，不阻断。
+      ansible.builtin.shell: |
+        target="{{ lookup('pipe', 'date +%s') }}"
+        now="$(date +%s)"
+        if [ "$target" -gt "$now" ]; then diff=$((target - now)); else diff=$((now - target)); fi
+        echo "节点 {{ inventory_hostname }} 与控制机偏差 ${diff} 秒"
+        if [ -f /etc/kubernetes/kubelet.conf ]; then
+          echo "节点已加入集群：不做硬性校验。若偏差很大且集群出现证书/token 异常，"
+          echo "请人工评估后停机校正：timedatectl set-time '$(date -d "@$target" '+%Y-%m-%d %H:%M:%S')'"
+          exit 0
+        fi
+        [ "$diff" -le 120 ]
+      register: node_clock_verify
+      changed_when: false
+      failed_when: node_clock_verify.rc != 0
+      when: offline_mode | bool
+
+    - name: 显示节点时钟处理结论
+      ansible.builtin.debug:
+        msg: "{{ node_clock_fix.stdout_lines | default(['(未执行时钟校正)']) }}"
+
     - name: 校验操作系统类型（仅支持 RedHat 系与 Debian 系，fail fast）
       ansible.builtin.assert:
         that: ansible_facts['os_family'] in ['RedHat', 'Debian']
@@ -26,6 +89,7 @@
           - service_cidr is defined
           - kube_proxy_mode in ['iptables', 'nftables']
           - kubeadm_config_api_version in ['v1beta3', 'v1beta4']
+          - (selinux_mode | default('disabled')) in ['permissive', 'disabled']
         fail_msg: "group_vars/all.yml 中的变量未正确配置，请检查后再执行"
 
     - name: 检查内存不低于 2GB（官方要求）
@@ -71,7 +135,8 @@
       failed_when: swap_check.stdout.strip() != '0'
 
     # ---------- 1.3 安全模块（RedHat 设 SELinux permissive；Ubuntu 用 AppArmor 无需操作）----------
-    - name: 将 SELinux 设置为 permissive 模式（仅 RedHat 系，官方要求）
+    - name: 将 SELinux 退出 enforcing（仅 RedHat 系，kubeadm 硬性要求：不得为 enforcing）
+      # permissive 与 disabled 都能满足要求；这里先保证当前会话不拦截
       ansible.builtin.shell: |
         if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = "Enforcing" ]; then
           setenforce 0
@@ -81,12 +146,19 @@
       changed_when: "'changed' in selinux_off.stdout"
       when: ansible_facts['os_family'] == 'RedHat'
 
-    - name: 持久化 SELinux permissive（仅 RedHat 系）
+    - name: 持久化 SELinux 模式（仅 RedHat 系，按 selinux_mode：permissive / disabled）
       ansible.builtin.lineinfile:
         path: /etc/selinux/config
         regexp: '^SELINUX='
-        line: 'SELINUX=permissive'
+        line: 'SELINUX={{ selinux_mode | default("disabled") }}'
       when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: 提示 SELinux disabled 需重启完全生效（当前会话已由 setenforce 0 兜底，不阻断安装）
+      ansible.builtin.debug:
+        msg: >-
+          selinux_mode=disabled：/etc/selinux/config 已写入 SELINUX=disabled，
+          彻底关闭需重启节点；本次安装期间已用 setenforce 0 保证不拦截，集群可正常装完。
+      when: ansible_facts['os_family'] == 'RedHat' and (selinux_mode | default('disabled')) == 'disabled'
 
     # ---------- 1.3a 离线 | 提前分发并安装全部本地系统包（offline_mode）----------
     # 离线包的 rpms/debs 已含 chrony、bash-completion、iptables/nftables 及全部依赖；
@@ -97,11 +169,26 @@
         dest: "{{ download_dir }}/rpms/"
       when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
 
-    - name: 离线 | RedHat/麒麟从本地 RPM 安装（禁止联网）
+    - name: 离线 | RedHat/麒麟从本地 RPM 安装（禁止联网；同版本已装的包自动跳过）
+      # changed_when 只在真的有待安装包时为 true：重复执行时全部已装 → 脚本直接 exit 0，
+      # PLAY RECAP 如实显示 ok 而不是每次都 changed。
+      ansible.builtin.shell: "{{ offline_rpm_install_cmd }}"
+      register: rpm_local_install
+      changed_when: "'待安装本地 RPM' in (rpm_local_install.stderr | default(''))"
+      when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
+
+    - name: 离线 | 校验 kube-proxy 用户态工具已就位（缺失立即失败，不拖到 03 才报错）
+      # 离线包可能因依赖被 --skip-broken 跳过；这里提前暴露，报错直接给出排查命令。
       ansible.builtin.shell: |
-        set -o pipefail
-        rpm --import "{{ download_dir }}/rpms/repomd.xml.key"
-        dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
+        tool="{{ 'nft' if kube_proxy_mode == 'nftables' else 'iptables' }}"
+        if ! command -v "$tool" >/dev/null 2>&1; then
+          echo "缺失 kube-proxy {{ kube_proxy_mode }} 模式所需的用户态工具：$tool" >&2
+          echo "排查：在节点手动执行 dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disablerepo='*' --skip-broken，观察哪些包被跳过" >&2
+          echo "若 {{ kube_proxy_mode }} 相关包因依赖被跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机按该目标系统重新收集" >&2
+          exit 1
+        fi
+        echo "$tool 可用：$(command -v "$tool")"
+      changed_when: false
       when: ansible_facts['os_family'] == 'RedHat' and offline_mode | bool
 
     - name: 离线 | 分发 DEB 到所有节点（Ubuntu/Debian）
@@ -110,10 +197,67 @@
         dest: "{{ download_dir }}/debs/"
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 
-    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载）
+    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载，同版本已装自动跳过）
+      # 与 RPM 分支的 offline_rpm_install_cmd 同一套语义：
+      #   1) 同版本已装的包不再传给 apt-get；全部已装时连 apt-get 都不拉起（重跑零风险、零耗时）。
+      #   2) 排除基础系统包：收集端用 apt-rdepends 抓的是**完整递归依赖闭包**，debs/ 里会带
+      #      systemd / libc6 / 内核镜像这类包。RPM 分支在 offline_rpm_install_cmd 里跳 systemd/kernel，
+      #      DEB 分支早先没有对应保护，直接 apt-get install debs/*.deb 会把节点基础系统换成
+      #      收集机仓库里的版本。这里跳过；跳过导致的依赖不满足由 apt-get 明确报错，不会静默装一半。
+      #   3) 收集端产出的 debs/kubernetes-release.key 不导入：本地 .deb 按路径安装时 apt 没有
+      #      Release 上下文，不做签名校验，导入无意义（与 RPM 侧必须 rpm --import 不同）。
+      # 注意：不要写 set -o pipefail —— 本任务在 Debian 上由 /bin/sh（dash）执行，dash 不支持该选项。
       ansible.builtin.shell: |
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download \
-          --no-install-recommends {{ download_dir }}/debs/*.deb
+        DEB_DIR="{{ download_dir }}/debs"
+        FILES=""
+        NEED=0
+        SKIPPED_INSTALLED=0
+        SKIPPED_BASE=0
+        for f in "$DEB_DIR"/*.deb; do
+          [ -f "$f" ] || continue
+          pkg="$(dpkg-deb -f "$f" Package 2>/dev/null || true)"
+          [ -n "$pkg" ] || continue
+          case "$pkg" in
+            systemd|systemd-*|libsystemd*|init|initscripts|\
+            libc6|libc6-*|\
+            linux-image-*|linux-headers-*|linux-modules-*|linux-base|\
+            dpkg|apt|apt-*)
+              echo "跳过基础系统包：$pkg" >&2
+              SKIPPED_BASE=$((SKIPPED_BASE + 1))
+              continue
+              ;;
+          esac
+          ver="$(dpkg-deb -f "$f" Version 2>/dev/null || true)"
+          if [ -n "$ver" ] && [ "$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)" = "$ver" ]; then
+            SKIPPED_INSTALLED=$((SKIPPED_INSTALLED + 1))
+            continue
+          fi
+          FILES="$FILES $f"
+          NEED=$((NEED + 1))
+        done
+        if [ -z "$FILES" ]; then
+          echo "没有需要安装的本地 DEB（${SKIPPED_INSTALLED} 个同版本已安装，${SKIPPED_BASE} 个基础系统包被跳过），跳过 apt-get" >&2
+          exit 0
+        fi
+        echo "待安装本地 DEB：${NEED} 个（另有 ${SKIPPED_INSTALLED} 个同版本已安装、${SKIPPED_BASE} 个基础系统包被跳过）" >&2
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download --no-install-recommends $FILES
+      register: deb_local_install
+      changed_when: "'待安装本地 DEB' in (deb_local_install.stderr | default(''))"
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
+
+    - name: 离线 | 校验 kube-proxy 用户态工具已就位（Debian 系，缺失立即失败）
+      # 与上面 RedHat 系的同名任务对称：离线包可能因依赖被跳过，这里提前暴露。
+      # /usr/sbin 兜底：Debian 的 nft / iptables 常在 /usr/sbin，ansible 的 /bin/sh PATH 不一定含它。
+      ansible.builtin.shell: |
+        tool="{{ 'nft' if kube_proxy_mode == 'nftables' else 'iptables' }}"
+        if ! command -v "$tool" >/dev/null 2>&1 && [ ! -x "/usr/sbin/$tool" ]; then
+          echo "缺失 kube-proxy {{ kube_proxy_mode }} 模式所需的用户态工具：$tool" >&2
+          echo "排查：在节点手动执行 apt-get install -y --no-download --no-install-recommends {{ download_dir }}/debs/*.deb，观察哪些包被跳过" >&2
+          echo "若 {{ kube_proxy_mode }} 相关包因依赖被跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机按该目标系统重新收集" >&2
+          exit 1
+        fi
+        echo "$tool 可用：$(command -v "$tool" || echo /usr/sbin/$tool)"
+      changed_when: false
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 
     # ---------- 1.4 时间同步 ----------
@@ -128,7 +272,7 @@
         path: /etc/chrony.conf
         regexp: '^(pool|server)\s+\S+'
         replace: 'pool {{ ntp_server }} iburst'
-      when: ansible_facts['os_family'] == 'RedHat'
+      when: ansible_facts['os_family'] == 'RedHat' and not (offline_mode | bool)
       notify: 重启 chrony
 
     - name: 配置 NTP 服务器（Ubuntu，配置文件 /etc/chrony/chrony.conf）
@@ -136,14 +280,16 @@
         path: /etc/chrony/chrony.conf
         regexp: '^(pool|server)\s+\S+'
         replace: 'pool {{ ntp_server }} iburst'
-      when: ansible_facts['os_family'] == 'Debian'
+      when: ansible_facts['os_family'] == 'Debian' and not (offline_mode | bool)
       notify: 重启 chrony
 
     - name: 启动 chrony 并设置开机自启（服务名：RedHat 为 chronyd，Ubuntu 为 chrony）
+      # 离线模式不启动：内网没有可达 NTP，chronyd 只会让手动校正的时间被反复拉回
       ansible.builtin.service:
         name: "{{ 'chronyd' if ansible_facts['os_family'] == 'RedHat' else 'chrony' }}"
         state: started
         enabled: true
+      when: not (offline_mode | bool)
 
     # ---------- 1.5 内核模块与 sysctl（Ubuntu 与 RedHat 系命令完全相同）----------
     - name: 加载 overlay、br_netfilter 模块并持久化（官方 + flannel 要求）

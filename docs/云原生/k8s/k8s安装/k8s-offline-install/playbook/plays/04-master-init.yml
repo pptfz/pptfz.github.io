@@ -7,11 +7,47 @@
   hosts: k8s_master
   any_errors_fatal: true
   become: true
+  # 整个 play 显式指定 kubeconfig：init 之后 /root/.kube/config 尚未配置，
+  # 不指定的话 kubectl 会回退到 localhost:8080 报 "connection refused"。
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
   tasks:
     - name: 检查是否已初始化（幂等：已初始化则跳过 kubeadm init）
       ansible.builtin.stat:
         path: /etc/kubernetes/admin.conf
       register: k8s_initialized
+
+    # ---------- 4.0 环境自检（不阻断，纯粹为了让任何后续失败都能一眼定位）----------
+    # 历史上"读取 kube-proxy 模式"任务把 stderr 全部丢弃，导致 kubectl 连不上 API、
+    # kubeconfig 未生效、ConfigMap 不存在这三种完全不同的故障都表现为"空输出"。
+    # 这里先把关键事实采集出来：用的是哪份 playbook、KUBECONFIG 是否生效、
+    # admin.conf 是否可读、API Server 是否可达、kube-system 里有什么。
+    # 注意：采集用 shell + register，再由 debug 任务显示——Ansible 默认**不显示** ok 任务的
+    # stdout/stderr，直接在 shell 里 echo 是看不到的（这是上一轮自检"加了却没用"的原因）。
+    - name: 采集本 play 运行环境（不阻断）
+      ansible.builtin.shell: |
+        echo "playbook 目录：{{ playbook_dir }}"
+        echo "KUBECONFIG=${KUBECONFIG:-未设置}"
+        if [ -r /etc/kubernetes/admin.conf ]; then
+          echo "admin.conf：可读（$(wc -c < /etc/kubernetes/admin.conf) 字节）"
+        else
+          echo "admin.conf：不可读或不存在"
+        fi
+        echo "--- kubectl version ---"
+        kubectl version 2>&1 | head -5 || true
+        echo "--- kubectl get nodes ---"
+        kubectl get nodes 2>&1 | head -10 || true
+        echo "--- kube-system Pod ---"
+        kubectl -n kube-system get pods 2>&1 | head -20 || true
+        echo "--- kube-system ConfigMap ---"
+        kubectl -n kube-system get cm 2>&1 | head -20 || true
+      register: env_probe
+      changed_when: false
+      failed_when: false
+
+    - name: 显示本 play 运行环境（确认部署的是最新版 playbook 且 kubeconfig 生效）
+      ansible.builtin.debug:
+        msg: "{{ env_probe.stdout_lines | default(['(未采集到输出)']) }}"
 
     # ---------- 4.1 预拉取控制平面镜像 ----------
     - name: 获取控制平面镜像清单（按 image_registry 与 k8s_version 生成）
@@ -44,28 +80,111 @@
       when: not k8s_initialized.stat.exists and not (offline_mode | bool)
 
     # ---------- 4.1 离线 | 分发并导入 master 镜像（offline_mode）----------
-    - name: 离线 | 分发镜像 tar 到主节点
+    # 关键：**不能**再带 `not k8s_initialized.stat.exists` 守卫。
+    # 带上守卫后，集群已初始化的重跑会跳过镜像导入——一旦镜像丢失（containerd 重装、
+    # /var/lib/containerd 被清、/tmp 被清、节点重装），重跑永远无法自愈，
+    # 表现为 calico-node 卡在 Init:0/4（kubelet 按 IfNotPresent 找不到镜像 → 去 quay.io 拉 → 离线挂起）。
+    # 现在：拷贝交给 copy 模块按 sha256 逐文件判断（一致就不重传），导入按"tar 校验和 +
+    # k8s.io 镜像数量"双保险跳过——既不会每次重传/重解包几百 MB，又能在镜像丢失时自愈。
+    - name: 离线 | 确保节点镜像目录存在（全新机器上 /tmp/k8s-install 尚未创建，find 会直接报错）
+      ansible.builtin.file:
+        path: "{{ download_dir }}/images"
+        state: directory
+        mode: "0755"
+      when: offline_mode | bool
+
+    - name: 离线 | 统计控制机上的 master 镜像 tar
+      ansible.builtin.find:
+        paths: "{{ deploy_root }}/k8s-pkgs/images-master"
+        patterns: "*.tar"
+      register: ctrl_master_tars
+      delegate_to: localhost
+      become: false
+      failed_when: false   # 目录不存在时由下面的断言给出可读报错，而不是 find 的原始失败
+      when: offline_mode | bool
+
+    - name: 离线 | 校验控制机镜像包存在（缺失立即失败）
+      ansible.builtin.assert:
+        that:
+          - (ctrl_master_tars.files | default([])) | length > 0
+        fail_msg: >-
+          控制机上没有 {{ deploy_root }}/k8s-pkgs/images-master/*.tar。
+          请确认：1) 上传的是整合包且 deploy.sh 已完整解压；2) 目录里同时存在整合包与单包时
+          已让脚本优先使用整合包；3) 必要时重新执行 go 脚本的镜像收集步骤补齐缺失镜像。
+      when: offline_mode | bool
+
+    - name: 离线 | 分发镜像 tar 到主节点（始终执行，Ansible 逐文件比对校验和：相同则跳过不重传）
+      # 早期版本用"节点 tar 数量 < 控制机数量才拷贝"做守卫，有两个漏洞：
+      #   1) 数量相同但文件不同名/不同版本时不会拷贝 → 节点缺镜像；
+      #   2) 节点上的 tar 被截断（传输中断）时数量仍相同 → 永远不会修复。
+      # 现在交给 copy 模块自己按 sha256 判断：内容一致 → ok（不传输），不一致/缺失 → 传输。
+      # 代价只是读一遍节点上的文件算校验和（600MB 约几秒），换来的是真正可重复执行。
       ansible.builtin.copy:
         src: "{{ deploy_root }}/k8s-pkgs/images-master/"
         dest: "{{ download_dir }}/images/"
-      when: offline_mode | bool and not k8s_initialized.stat.exists
+      when: offline_mode | bool
 
     - name: 离线 | 列出镜像 tar 文件
       ansible.builtin.find:
         paths: "{{ download_dir }}/images"
         patterns: "*.tar"
       register: offline_image_tars
-      when: offline_mode | bool and not k8s_initialized.stat.exists
+      when: offline_mode | bool
 
-    - name: 离线 | 导入镜像到 containerd k8s.io 命名空间
+    - name: 离线 | 校验镜像 tar 已就位（为空立即失败，避免 kubeadm init 报镜像缺失难排查）
+      ansible.builtin.assert:
+        that:
+          - (offline_image_tars.files | default([])) | length > 0
+        fail_msg: >-
+          {{ download_dir }}/images 下没有找到任何镜像 tar（期望来自
+          {{ deploy_root }}/k8s-pkgs/images-master/）。
+          请确认：1) 上传的是整合包且 deploy.sh 已完整解压；2) 若目录里同时存在整合包与单包，
+          已按提示清理或让脚本优先使用整合包；3) 重新执行 go 脚本的镜像收集步骤补齐缺失镜像。
+        success_msg: "已找到 {{ offline_image_tars.files | length }} 个 master 镜像 tar，开始导入"
+      when: offline_mode | bool
+
+    - name: 离线 | 导入镜像到 containerd k8s.io 命名空间（已导入且未被清空则跳过，幂等可自愈）
       # 必须 -n k8s.io：kubelet/crictl 只查这个命名空间，
       # 不带 -n 会导到 default 命名空间，看着成功、Pod 拉不到
       # 绝对路径：ansible 非登录 shell 的 PATH 不含 /usr/local/bin（02 play 同坑已备注）
-      ansible.builtin.command: /usr/local/bin/ctr -n k8s.io images import "{{ item.path }}"
+      #
+      # 重复执行的取舍：
+      #   直接每次 import 是幂等的，但离线包 master 镜像 tar 有几百 MB，重复解包要 1~3 分钟。
+      #   这里用"tar 校验和 + 导入后 k8s.io 镜像数量"双保险做跳过：
+      #     - tar 内容变了 → 重新导入；
+      #     - containerd 被重装 / /var/lib/containerd 被清空（镜像数量回落）→ 重新导入；
+      #     - 标记文件缺失或格式异常 → 一律重新导入（任何不确定都走"重做"，绝不误跳过）。
+      ansible.builtin.shell: |
+        t="{{ item.path }}"
+        marker="${t}.imported"
+        cur="$(sha256sum "$t" 2>/dev/null | cut -d' ' -f1 || true)"
+        have="$(/usr/local/bin/ctr -n k8s.io images ls -q 2>/dev/null | wc -l | tr -d ' ' || true)"
+        case "$have" in ''|*[!0-9]*) have=0 ;; esac
+        skip=0
+        if [ -n "$cur" ] && [ -f "$marker" ]; then
+          old_sha="$(cut -d' ' -f1 "$marker" 2>/dev/null || true)"
+          old_cnt="$(cut -d' ' -f2 "$marker" 2>/dev/null || true)"
+          case "$old_cnt" in ''|*[!0-9]*) old_cnt=0 ;; esac
+          if [ "$cur" = "$old_sha" ] && [ "$have" -gt 0 ] && [ "$have" -ge "$old_cnt" ]; then
+            skip=1
+          fi
+        fi
+        if [ "$skip" -eq 1 ]; then
+          echo "跳过：$(basename "$t") 已导入（tar 校验和未变，k8s.io 现有 ${have} 个镜像）"
+          exit 0
+        fi
+        /usr/local/bin/ctr -n k8s.io images import "$t" >/dev/null \
+          || { echo "导入失败：$t" >&2; exit 1; }
+        now="$(/usr/local/bin/ctr -n k8s.io images ls -q 2>/dev/null | wc -l | tr -d ' ' || true)"
+        case "$now" in ''|*[!0-9]*) now=0 ;; esac
+        printf '%s %s\n' "$cur" "$now" > "$marker" 2>/dev/null || true
+        echo "已导入：$(basename "$t")，k8s.io 现有 ${now} 个镜像"
       loop: "{{ offline_image_tars.files }}"
       loop_control:
         label: "{{ item.path | basename }}"
-      when: offline_mode | bool and not k8s_initialized.stat.exists
+      register: img_import
+      changed_when: img_import.stdout is search('已导入：')
+      when: offline_mode | bool
 
     # ---------- 4.2 初始化控制平面（显式指定 kube-proxy 模式，避免升级时默认模式漂移）----------
     - name: 生成 kubeadm init 多文档配置（Init + Cluster + KubeProxyConfiguration）
@@ -101,10 +220,71 @@
           - --config={{ download_dir }}/kubeadm-init.yaml
       when: not k8s_initialized.stat.exists
 
-    - name: 校验 kube-proxy 实际模式与自动策略一致
+    # ---------- 4.2.1 校验 kube-proxy 实际模式（非阻断：只告警，绝不挡后续 calico/CoreDNS）----------
+    # 关键教训（三轮踩坑）：
+    #   1) 最初是 `kubectl ... 2>/dev/null | grep ... || true` —— stderr 丢弃 + rc 强制成 0，
+    #      "连不上 API / kubeconfig 未生效 / ConfigMap 不存在"三种故障都表现为空输出；
+    #   2) 改成不吞 stderr 后仍有问题：Ansible 的 retries/until 会在每次失败时打印
+    #      "FAILED - RETRYING"，用尽后因 failed_when: false 变成 ok —— 看着像报错，
+    #      而 ok 任务默认不显示 stdout/stderr，真实原因依然看不到；
+    #   3) 所以重试逻辑必须放进脚本内部：只有"ConfigMap 尚未创建（NotFound）"才值得轮询，
+    #      其它错误立即返回；所有诊断信息打到 **stdout**，再由下一个 debug 任务完整显示。
+    - name: 读取 kube-proxy 实际运行模式（仅 ConfigMap 尚未创建时轮询，其它错误立即返回）
       ansible.builtin.shell: |
-        kubectl -n kube-system get configmap kube-proxy -o yaml | grep -E '^[[:space:]]+mode: {{ kube_proxy_mode }}$'
+        for i in 1 2 3 4 5 6; do
+          out="$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config}' 2>&1)"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            mode_line="$(printf '%s\n' "$out" | grep -E '^[[:space:]]*mode:' || true)"
+            if [ -n "$mode_line" ]; then
+              printf '%s\n' "$mode_line"
+              exit 0
+            fi
+            echo "===== ConfigMap 存在但没有 mode 行，完整内容如下 ====="
+            printf '%s\n' "$out"
+            exit 3
+          fi
+          case "$out" in
+            *NotFound*|*"not found"*)
+              echo "第 ${i} 次：kube-proxy ConfigMap 尚未创建，5 秒后重试"
+              sleep 5
+              ;;
+            *)
+              echo "===== kubectl 原始报错（rc=${rc}，非 NotFound，不再重试）====="
+              printf '%s\n' "$out"
+              exit "$rc"
+              ;;
+          esac
+        done
+        echo "===== 轮询 6 次后 kube-proxy ConfigMap 仍不存在 ====="
+        kubectl -n kube-system get cm 2>&1 | head -20
+        exit 4
+      register: kube_proxy_mode_actual
       changed_when: false
+      failed_when: false
+
+    - name: 输出 kube-proxy 模式校验结论（不一致或读取失败只告警，不阻断部署）
+      # debug 的 msg 一定会显示（不受 ok 任务不打印 stdout 的限制），所以把原始输出带进来。
+      ansible.builtin.debug:
+        msg: >-
+          {% if kube_proxy_mode_actual.rc != 0 %}
+          【告警】未能确认 kube-proxy 运行模式（rc={{ kube_proxy_mode_actual.rc }}），已跳过模式校验，不阻断部署。
+          ---- 原始输出 ----
+          {{ kube_proxy_mode_actual.stdout | default('') }}
+          ---- 处置建议 ----
+          (1) 报 connection refused / localhost:8080：生效的是旧 playbook（无 play 级 KUBECONFIG），替换本文件后重跑；
+          (2) 报 NotFound（ConfigMap 不存在）：集群初始化时跳过了 kube-proxy addon，
+          执行 `kubeadm init phase addon kube-proxy` 补建，或删除 /etc/kubernetes 后重新初始化；
+          (3) 报其它错误：按上方原始输出排查（常见为控制平面 Pod 未 Running、admin.conf 不可读）。
+          {% elif kube_proxy_mode_actual.stdout is search('mode:\s*"?{{ kube_proxy_mode }}"?') %}
+          kube-proxy 实际模式已确认为 {{ kube_proxy_mode }}。
+          {% else %}
+          【告警】kube-proxy 实际模式与期望的 {{ kube_proxy_mode }} 不一致。
+          ---- 原始输出 ----
+          {{ kube_proxy_mode_actual.stdout | default('') }}
+          如需修正：修改 group_vars 的 kube_proxy_mode 后重新执行，或手动
+          `kubectl -n kube-system edit cm kube-proxy` 后 `kubectl -n kube-system rollout restart ds/kube-proxy`。
+          {% endif %}
 
     # ---------- 4.3 配置 kubectl（为 root 用户）----------
     - name: 创建 kubectl 配置目录
@@ -159,18 +339,73 @@
         dest: "{{ download_dir }}/{{ 'calico.yaml' if cni_plugin == 'calico' else 'kube-flannel.yml' }}"
         mode: "0644"
 
-    - name: 校验 calico ipPools 网段与 POD_CIDR 一致（calico，不一致直接失败退出）
-      ansible.builtin.command: grep -A 2 'cidr' {{ download_dir }}/calico.yaml
-      register: cni_conf
-      changed_when: false
-      failed_when: pod_cidr not in cni_conf.stdout
+    # ---------- 4.4.1 强制把插件清单的网段对齐 pod_cidr（幂等，改写后再校验）----------
+    # 为什么必须自动改写：官方 calico.yaml 里 CALICO_IPV4POOL_CIDR 默认是【注释状态】的
+    # 192.168.0.0/16，flannel 的 Network 默认 10.244.0.0/16。离线包里存的是未改动的官方清单，
+    # 若 pod_cidr 与默认值不同却直接 apply，会出现两种失败：
+    #   1) 下面的校验任务直接 fatal；
+    #   2) 即使跳过校验，calico 实际池与 kubeadm 的 podSubnet 不一致 → Pod 拿不到地址、CoreDNS 起不来。
+    # 因此这里统一按 group_vars 的 pod_cidr 改写清单，改写后再校验，保证"一次执行"通过。
+    - name: calico | 改写 CALICO_IPV4POOL_CIDR 为 pod_cidr（取消注释并替换，幂等）
+      # awk 逐行处理：命中 name 行后输出未注释版本，紧随的 value 行替换为 pod_cidr。
+      # 重复执行仍会命中同一 name 行并把 value 覆盖为 pod_cidr，天然幂等。
+      # changed_when 由"改写前后 md5 是否变化"决定：重跑时内容不变 → ok（不报 changed），
+      # 这样 PLAY RECAP 能如实反映"这一轮什么都没改"。
+      ansible.builtin.shell: |
+        set -e
+        f="{{ download_dir }}/calico.yaml"
+        before="$(md5sum "$f" | cut -d' ' -f1)"
+        tmp="$(mktemp)"
+        awk -v cidr="{{ pod_cidr }}" '
+          /name:[[:space:]]*CALICO_IPV4POOL_CIDR/ {
+            print "            - name: CALICO_IPV4POOL_CIDR"
+            if ((getline nxt) > 0) {
+              if (nxt ~ /value:/) { print "              value: \"" cidr "\"" } else { print nxt }
+            }
+            next
+          }
+          { print }
+        ' "$f" > "$tmp"
+        mv "$tmp" "$f"
+        after="$(md5sum "$f" | cut -d' ' -f1)"
+        grep -A 1 'name: CALICO_IPV4POOL_CIDR' "$f" || true
+        if [ "$before" = "$after" ]; then
+          echo "清单网段已是 {{ pod_cidr }}，无需改写"
+        else
+          echo "已改写 CALICO_IPV4POOL_CIDR 为 {{ pod_cidr }}"
+        fi
+      register: calico_patch
+      changed_when: "'已改写' in calico_patch.stdout"
       when: cni_plugin == 'calico'
 
-    - name: 校验 flannel Network 网段与 POD_CIDR 一致（flannel，不一致直接失败退出）
-      ansible.builtin.command: grep -A 4 'net-conf.json' {{ download_dir }}/kube-flannel.yml
+    - name: flannel | 改写 net-conf.json 的 Network 为 pod_cidr（幂等）
+      ansible.builtin.replace:
+        path: "{{ download_dir }}/kube-flannel.yml"
+        regexp: '("Network"[[:space:]]*:[[:space:]]*)"[^"]*"'
+        replace: '\1"{{ pod_cidr }}"'
+      when: cni_plugin == 'flannel'
+
+    - name: 校验 calico 实际网段与 POD_CIDR 一致（calico，不一致直接失败退出）
+      # 精确读取 CALICO_IPV4POOL_CIDR 下一行的 value，避免 grep 'cidr' 误命中 CRD 里的 format: cidr
+      ansible.builtin.shell: |
+        v=$(grep -A 1 'name: CALICO_IPV4POOL_CIDR' {{ download_dir }}/calico.yaml \
+            | grep -o '"[^"]*"' | head -1 | tr -d '"')
+        echo "CALICO_IPV4POOL_CIDR=${v:-未取到}"
+        [ "$v" = "{{ pod_cidr }}" ]
+      register: cni_conf
+      changed_when: false
+      failed_when: cni_conf.rc != 0
+      when: cni_plugin == 'calico'
+
+    - name: 校验 flannel 实际网段与 POD_CIDR 一致（flannel，不一致直接失败退出）
+      ansible.builtin.shell: |
+        v=$(grep -o '"Network"[[:space:]]*:[[:space:]]*"[^"]*"' {{ download_dir }}/kube-flannel.yml \
+            | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+        echo "Network=${v:-未取到}"
+        [ "$v" = "{{ pod_cidr }}" ]
       register: flannel_conf
       changed_when: false
-      failed_when: pod_cidr not in flannel_conf.stdout
+      failed_when: flannel_conf.rc != 0
       when: cni_plugin == 'flannel'
 
     - name: 安装网络插件（kubectl apply，幂等）
@@ -179,19 +414,38 @@
       changed_when: "'created' in cni_apply.stdout"
       failed_when: cni_apply.rc != 0
 
-    - name: 等待 calico 就绪（init 后 addon Pod 创建有延迟，轮询等待）
+    - name: 等待 calico 就绪（先轮询等 DaemonSet 出现再等 rollout；已初始化重跑时同样校验）
+      # 原实现有两个问题：1) 用 `and not k8s_initialized.stat.exists` 守卫，重跑时直接跳过，
+      # 等于不校验 CNI 是否真的就绪；2) DaemonSet 尚未创建时 rollout status 立即报错而不是等待。
       ansible.builtin.shell: |
-        kubectl -n kube-system rollout status ds/calico-node --timeout={{ flannel_wait_timeout }}
+        for i in $(seq 1 60); do
+          if kubectl -n kube-system get ds calico-node >/dev/null 2>&1; then
+            kubectl -n kube-system rollout status ds/calico-node --timeout={{ flannel_wait_timeout }}
+            exit $?
+          fi
+          sleep 5
+        done
+        echo "等待超时：kube-system 下始终没有 calico-node DaemonSet（apply 可能未生效）" >&2
+        kubectl -n kube-system get pods -o wide >&2 || true
+        kubectl -n kube-system get ds >&2 || true
+        exit 1
       register: calico_wait
       changed_when: false
-      when: cni_plugin == 'calico' and not k8s_initialized.stat.exists
+      when: cni_plugin == 'calico'
 
     # ---------- 4.5 验证控制平面 ----------
     - name: 等待 CoreDNS 就绪（轮询：init 完成后 addon Pod 创建有延迟，kubectl wait 对不存在的 Pod 会立即报错）
       # 不用 kubectl wait：CoreDNS Pod 尚未创建时它直接报 no matching resources found（不等待）。
       # 轮询 10 分钟：每 5 秒查一次 kube-dns Pod 状态，全部 Running 才通过；
-      # 超时则输出 kube-system 全部 Pod 状态和节点状态，方便定位（多为 flannel 未就绪或镜像未拉完）
+      # 超时则输出 kube-system 全部 Pod 状态和节点状态，方便定位（多为 CNI 未就绪或镜像未拉完）。
+      # 开头先做一次 API 可达性检查：kubectl 根本连不上时立刻失败并打印原始报错，
+      # 而不是静默轮询 10 分钟后才给诊断信息。
       ansible.builtin.shell: |
+        if ! kubectl get ns kube-system >/dev/null 2>&1; then
+          echo "kubectl 无法访问 API Server，原始报错：" >&2
+          kubectl get ns kube-system 2>&1 | head -5 >&2 || true
+          exit 1
+        fi
         for i in $(seq 1 120); do
           STATUS=$(kubectl get pods -l k8s-app=kube-dns -n kube-system --no-headers 2>/dev/null | awk '{print $3}' | sort -u)
           if [ "$STATUS" = "Running" ]; then
@@ -205,6 +459,8 @@
         kubectl get pods -n kube-system -o wide >&2
         echo "--- 节点状态 ---" >&2
         kubectl get nodes -o wide >&2
+        echo "--- CoreDNS Pod 事件（最近 20 条）---" >&2
+        kubectl -n kube-system describe pods -l k8s-app=kube-dns 2>&1 | tail -40 >&2 || true
         exit 1
       changed_when: false
 

@@ -1781,7 +1781,7 @@ func offerOfflinePackageDownload(r *bufio.Reader, v *Version, arch string, plugi
 	fmt.Fprintf(os.Stderr, "%s\n", cErr(cBold, ">>> 接下来自动检测并下载镜像（安装包已完成，无需再次运行）"))
 	if err := runImageCollection(r, provider, plan.Arch, plan.KubernetesVersion, plan.Target); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf("警告：镜像收集未完成（%v）", err)))
-		fmt.Fprintf(os.Stderr, ">>> 安装包已生成；稍后运行 go run k8s-offline-install.go 选择 2 可单独补下载镜像\n")
+		fmt.Fprintf(os.Stderr, ">>> 安装包已生成；稍后运行 go run k8s-offline-install.go 选择 2 可单独补下载镜像（已导出的镜像会自动跳过，只补拉失败的）\n")
 		return nil
 	}
 	// 按实际文件确认镜像资源是否真的就绪，不能想当然认为就绪。
@@ -3071,6 +3071,81 @@ func imageOutputPaths(version, target, arch string) (string, string) {
 	return outDir, archivePath
 }
 
+// dockerPullWithRetry 拉取镜像并自动重试。
+// 镜像站（尤其 m.daocloud.io 回源 registry.k8s.io）在大层传输途中容易断流，
+// 典型报错：short read: expected N bytes but got M: unexpected EOF。
+// 共 4 次尝试（首次 + 3 次重试），重试间隔 5s → 15s → 30s。
+func dockerPullWithRetry(image, platform string) error {
+	backoffs := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if attempt > 0 {
+			wait := backoffs[attempt-1]
+			fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf("    拉取失败，%s 后重试（第 %d/%d 次）：%v", wait, attempt, len(backoffs), lastErr)))
+			time.Sleep(wait)
+		}
+		if err := runDocker("pull", "--platform", platform, image); err != nil {
+			lastErr = err
+			continue
+		}
+		if attempt > 0 {
+			fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, "    重试成功"))
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// imageTarReady 判断某镜像的导出 tar 是否已完整落盘（断点续跑用）。
+// master/node/all 三种范围对应的文件都必须存在且非空，才算完成。
+func imageTarReady(stagingDir, scope, filename string) bool {
+	var paths []string
+	switch scope {
+	case "master", "all":
+		paths = append(paths, filepath.Join(stagingDir, "images-master", filename))
+	}
+	switch scope {
+	case "node", "all":
+		paths = append(paths, filepath.Join(stagingDir, "images-node", filename))
+	}
+	if len(paths) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil || info.Size() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneStagingTars 清理暂存目录里不属于本次镜像清单的残留文件（含中断留下的 .part）。
+func pruneStagingTars(stagingDir string, images []AcceleratedImage) {
+	expected := map[string]bool{}
+	for _, image := range images {
+		expected[strings.NewReplacer("/", "_", ":", "_", "@", "_").Replace(image.Original)+".tar"] = true
+	}
+	for _, scope := range []string{"master", "node"} {
+		dir := filepath.Join(stagingDir, "images-"+scope)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() {
+				continue
+			}
+			if strings.HasSuffix(name, ".part") || !expected[name] {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					fmt.Fprintf(os.Stderr, ">>> 警告：清理残留文件 %s 失败：%v\n", name, err)
+				}
+			}
+		}
+	}
+}
+
 func collectImagesWithDocker(images []AcceleratedImage, version, target, arch string) (string, error) {
 	if arch != "amd64" && arch != "arm64" {
 		return "", fmt.Errorf("下载架构只支持 amd64/arm64，收到：%s", arch)
@@ -3084,10 +3159,8 @@ func collectImagesWithDocker(images []AcceleratedImage, version, target, arch st
 
 	outDir, archivePath := imageOutputPaths(version, target, arch)
 	stagingDir := outDir + ".tmp"
-	if err := os.RemoveAll(stagingDir); err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(stagingDir)
+	// 断点续跑：不再开场清空暂存目录，上次已完整导出的 tar 直接复用；
+	// 只有全部镜像成功后才整体改名为正式目录，失败时暂存目录原样保留供下次补拉。
 	if err := os.MkdirAll(filepath.Join(stagingDir, "images-master"), 0o755); err != nil {
 		return "", err
 	}
@@ -3095,45 +3168,90 @@ func collectImagesWithDocker(images []AcceleratedImage, version, target, arch st
 		return "", err
 	}
 
+	var failed []string
+	done := 0
 	for i, image := range images {
 		filename := strings.NewReplacer("/", "_", ":", "_", "@", "_").Replace(image.Original) + ".tar"
 		fmt.Printf(">>> [%d/%d] Docker 拉取 %s（linux/%s）\n", i+1, len(images), image.Accelerated, arch)
-		if err := runDocker("pull", "--platform", "linux/"+arch, image.Accelerated); err != nil {
-			return "", err
+
+		if imageTarReady(stagingDir, image.Scope, filename) {
+			fmt.Printf("    已存在完整导出文件，跳过：%s\n", filename)
+			done++
+			continue
+		}
+
+		// 单个镜像失败不中断整轮：继续拉后面的，最后统一汇总。
+		recordFailure := func(err error) {
+			fmt.Fprintf(os.Stderr, "%s\n", cErr(cRed, fmt.Sprintf("    失败：%s（%v）", image.Accelerated, err)))
+			failed = append(failed, image.Accelerated)
+		}
+
+		if err := dockerPullWithRetry(image.Accelerated, "linux/"+arch); err != nil {
+			recordFailure(err)
+			continue
 		}
 		if err := runDocker("tag", image.Accelerated, image.Original); err != nil {
-			return "", err
+			recordFailure(err)
+			continue
 		}
+
+		// 先写 .part 再改名，避免中途中断留下"看起来完整"的半截 tar 被续跑误判为已完成。
 		save := func(scope string) (string, error) {
-			path := filepath.Join(stagingDir, "images-"+scope, filename)
-			fmt.Printf("    导出原始镜像名：%s → %s\n", image.Original, path)
-			if err := runDocker("save", "-o", path, image.Original); err != nil {
+			final := filepath.Join(stagingDir, "images-"+scope, filename)
+			part := final + ".part"
+			fmt.Printf("    导出原始镜像名：%s → %s\n", image.Original, final)
+			if err := runDocker("save", "-o", part, image.Original); err != nil {
+				os.Remove(part)
 				return "", err
 			}
-			return path, nil
+			if err := os.Rename(part, final); err != nil {
+				os.Remove(part)
+				return "", fmt.Errorf("导出文件落盘失败：%v", err)
+			}
+			return final, nil
 		}
+
 		switch image.Scope {
 		case "master":
 			if _, err := save("master"); err != nil {
-				return "", err
+				recordFailure(err)
+				continue
 			}
 		case "node":
 			if _, err := save("node"); err != nil {
-				return "", err
+				recordFailure(err)
+				continue
 			}
 		case "all":
 			masterPath, err := save("master")
 			if err != nil {
-				return "", err
+				recordFailure(err)
+				continue
 			}
 			nodePath := filepath.Join(stagingDir, "images-node", filename)
-			if err := copyFile(masterPath, nodePath); err != nil {
-				return "", err
+			nodePart := nodePath + ".part"
+			if err := copyFile(masterPath, nodePart); err != nil {
+				os.Remove(nodePart)
+				recordFailure(err)
+				continue
+			}
+			if err := os.Rename(nodePart, nodePath); err != nil {
+				os.Remove(nodePart)
+				recordFailure(fmt.Errorf("复制到 node 目录失败：%v", err))
+				continue
 			}
 		default:
 			return "", fmt.Errorf("未知节点范围：%s", image.Scope)
 		}
+		done++
 	}
+
+	if len(failed) > 0 {
+		fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf(">>> 本轮完成 %d/%d 个镜像，失败 %d 个：%s", done, len(images), len(failed), strings.Join(failed, "、"))))
+		return "", fmt.Errorf("有 %d 个镜像未完成；已导出的文件保留在 %s，重新运行本步骤会自动跳过并只补拉失败的镜像", len(failed), stagingDir)
+	}
+
+	pruneStagingTars(stagingDir, images)
 
 	if err := os.RemoveAll(outDir); err != nil {
 		return "", err
@@ -3149,7 +3267,6 @@ func collectImagesWithDocker(images []AcceleratedImage, version, target, arch st
 	}
 	return archivePath, nil
 }
-
 func validateAccelerationArchitecture(provider, arch string) error {
 	// 当前 UCloud 手动加速结果按实际验证仅可用于 AMD64；ARM64 必须在 API 检测和下载前阻止。
 	if provider == "ucloud" && arch != "amd64" {

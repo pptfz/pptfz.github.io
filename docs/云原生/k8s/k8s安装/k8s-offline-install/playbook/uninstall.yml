@@ -1,0 +1,27 @@
+# ============================================================
+# 完全卸载入口：撤销 site.yml 做过的全部操作
+#
+# 使用方法：
+#   ansible-playbook -i inventory.ini uninstall.yml
+#   或：bash k8s-offline-deploy.sh --uninstall
+#
+# 与 site.yml 的关系：
+#   site.yml     = 安装（01 前置准备 → 02 containerd → 03 三件套 → 04 master → 05 node）
+#   uninstall.yml = 卸载（99 一步到位，覆盖 01~05 全部产物）
+#
+# 设计原则：
+#   - 可重复执行：每一步先判断再动手，已清理过的节点再跑一遍不会报错。
+#   - 不破坏操作系统：只删本套部署装上去的东西；删 /usr/local 下的二进制前先用
+#     rpm -qf 确认不属于任何系统包，属于系统包的一律保留。
+#   - 失败不阻断其它节点（any_errors_fatal: false），最后由「残留检查」逐台报告。
+#   - 不切断 Ansible 自身的连接：全程不启用防火墙、不执行 setenforce 1。
+#
+# 行为开关（group_vars/all.yml）：
+#   uninstall_remove_system_pkgs  是否连同离线包安装的系统包一起卸载（默认 false）
+#   uninstall_selinux_mode        /etc/selinux/config 写回什么值（默认 enforcing）
+#   uninstall_restore_firewall    是否恢复 firewalld / ufw（默认 false）
+#
+# 无法撤销的三项：主机名、系统时间、SELinux 运行态（详见 plays/99-uninstall.yml 头部注释）。
+# ============================================================
+
+- import_playbook: plays/99-uninstall.yml

@@ -1,0 +1,2 @@
+# 采集端编译产物：脚本常变，不提交二进制，统一用 go run k8s-offline-install.go
+k8s-offline-install

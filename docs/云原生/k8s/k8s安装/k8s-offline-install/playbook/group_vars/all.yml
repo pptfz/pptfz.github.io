@@ -8,6 +8,10 @@
 # ============================================================
 
 # ---------- 部署模式 ----------
+# SELinux 模式：kubeadm 只要求"不得为 enforcing"，permissive / disabled 均满足
+#   permissive（默认，官方推荐）：不拦截但保留 AVC 审计日志，出问题好排查
+#   disabled：完全关闭（/etc/selinux/config 写入后需重启节点才彻底生效；本次安装期间由 setenforce 0 兜底）
+selinux_mode: disabled
 offline_mode: true           # true = 离线部署：跳过全部公网下载/镜像拉取，改用部署根目录 k8s-pkgs/ 本地资源
                              # 联网环境装集群改回 false，行为与原 playbook 完全一致
 # 部署根目录（site.yml 所在目录 = k8s-pkgs/ 的上一级）。
@@ -19,6 +23,10 @@ deploy_root: "{{ (playbook_dir ~ '/..') | normpath }}"
 # ---------- 版本变量（与本次离线包一致，示例为 v1.38.0 / calico）----------
 k8s_version: v1.38.0 # Kubernetes 版本（带 v 前缀）；包名不带 v（playbook 中用 replace 过滤器处理）
 k8s_minor: 1.38 # 小版本
+# Debian/Ubuntu 分支的 apt 包版本号（不带 v 前缀）。
+# 03 号 play 的 apt 安装任务引用此变量，缺失会导致整个 play 渲染失败（undefined variable）。
+# 实际取值以 apt 仓库为准（形如 1.38.0-1.1），可用 apt-cache madison kubelet 查询后覆盖。
+k8s_deb_pkg_version: "{{ k8s_version | replace('v', '') }}"
 containerd_version: 2.4.1 # containerd 版本
 runc_version: 1.5.2 # runc 版本
 cni_plugins_version: v1.9.1 # CNI 插件版本
@@ -28,8 +36,14 @@ pause_version: 3.10.2 # pause 沙箱镜像版本（精确 tag，与 kubeadm 预�
 # ---------- 网络插件（离线包按收集时的选择分发，calico 清单在 k8s-pkgs/）----------
 cni_plugin: calico           # calico 或 flannel（与收集离线包时的选择一致）
 calico_version: v3.33.1      # calico 版本
-pod_cidr: 10.244.0.0/16      # Pod 网段（calico 默认 192.168.0.0/16，flannel 默认 10.244.0.0/16；
-                             # 两边必须与插件清单内 Network/ipPools 配置一致，不一致 play 会校验失败）
+# flannel 版本：仅 cni_plugin=flannel 时生效（本次离线包按 calico 分发，用不到）。
+# 02 号 play 的下载任务引用此变量，未定义会导致整段任务渲染失败，这里给一个占位值；
+# 切换到 flannel 时请改成实际版本（形如 v0.27.4）并用 go 脚本按 flannel 重新收集离线包。
+flannel_version: v0.27.4
+pod_cidr: 10.244.0.0/16      # Pod 网段（calico 官方默认 192.168.0.0/16，flannel 默认 10.244.0.0/16）
+                             # 04 号 play 会自动把插件清单改写成本值（calico 取消 CALICO_IPV4POOL_CIDR
+                             # 注释并替换、flannel 替换 net-conf.json 的 Network），改写后再校验，
+                             # 因此这里填什么都不会出现"清单网段与 podSubnet 不一致"的问题。
 service_cidr: 10.96.0.0/12   # Service 网段（官方默认）
 
 # ---------- kube-proxy（与离线包收集策略一致，勿随意改）----------
@@ -45,3 +59,75 @@ ntp_server: ntp.aliyun.com       # 时间同步服务器（离线环境可换内
 download_dir: /tmp/k8s-install   # 节点上的安装包中转目录（重复执行时已存在的自动跳过）
 flannel_wait_timeout: 600s       # 等待 CoreDNS 就绪的超时时间
 node_ready_retries: 30           # 等待所有节点 Ready 的重试次数（每次间隔 10 秒）
+
+# ---------- 离线本地 RPM 安装命令（01-prepare 与 03-k8s-packages 共用，避免两处逻辑漂移）----------
+# 1) 公钥导入失败（常见于系统时间不准：No binding signature at time）时降级 --nogpgcheck，不让整个安装卡住
+# 2) 排除 systemd/kernel 系：本地包里的 systemd 主包会触发 dnf "移除受保护包（systemd, systemd-udev）"
+#    保护而让整条 localinstall 整体拒绝。systemd-libs / systemd-pam 一并跳过是有意为之：
+#    只装 systemd-libs 而不装同版本 systemd 主包会产生版本错配依赖冲突，反而连带 --skip-broken
+#    跳过更多包。节点自身已装同版本 systemd 系列，跳过无损失。
+# 3) --disablerepo='*' 彻底不访问网络（离线环境避免元数据超时）；仍有冲突时用 --skip-broken 兜底
+offline_rpm_install_cmd: |
+  set -o pipefail
+  RPM_DIR="{{ download_dir }}/rpms"
+  GPG_OPT=""
+  if [ -f "$RPM_DIR/repomd.xml.key" ]; then
+    if ! rpm --import "$RPM_DIR/repomd.xml.key" 2>/tmp/k8s-key-import.err; then
+      echo "警告：仓库公钥导入失败（多为系统时间不准），本次本地安装降级为 --nogpgcheck" >&2
+      cat /tmp/k8s-key-import.err >&2 || true
+      GPG_OPT="--nogpgcheck"
+    fi
+  else
+    echo "警告：未找到 $RPM_DIR/repomd.xml.key，本次本地安装降级为 --nogpgcheck" >&2
+    GPG_OPT="--nogpgcheck"
+  fi
+  FILES=""
+  NEED=0
+  SKIPPED_INSTALLED=0
+  for f in "$RPM_DIR"/*.rpm; do
+    [ -f "$f" ] || continue
+    name="$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null || true)"
+    case "$name" in
+      systemd|systemd-*|kernel|kernel-*)
+        echo "跳过受保护/内核包：$name" >&2
+        continue
+        ;;
+    esac
+    # 重复执行：同版本（完整 NEVRA）已安装的包直接不传给 dnf。
+    # 全部已装时 FILES 为空 → 连 dnf 都不拉起，重跑零风险、零耗时。
+    nevra="$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$f" 2>/dev/null || true)"
+    if [ -n "$nevra" ] && rpm -q "$nevra" >/dev/null 2>&1; then
+      SKIPPED_INSTALLED=$((SKIPPED_INSTALLED + 1))
+      continue
+    fi
+    FILES="$FILES $f"
+    NEED=$((NEED + 1))
+  done
+  if [ -z "$FILES" ]; then
+    echo "没有需要安装的本地 RPM（${SKIPPED_INSTALLED} 个已安装，其余为受保护/内核包），跳过 dnf" >&2
+    exit 0
+  fi
+  echo "待安装本地 RPM：${NEED} 个（另有 ${SKIPPED_INSTALLED} 个同版本已安装被跳过）" >&2
+  if ! dnf -y localinstall --disablerepo='*' --disableexcludes=kubernetes $GPG_OPT $FILES; then
+    echo "警告：部分包存在冲突，使用 --skip-broken 重试（跳过无法安装的包）" >&2
+    dnf -y localinstall --disablerepo='*' --disableexcludes=kubernetes $GPG_OPT $FILES --skip-broken
+  fi
+
+# ---------- 完全卸载（plays/99-uninstall.yml / uninstall.yml）----------
+# 是否连同离线包安装的系统包（nftables / chrony / bash-completion / iptables 等）一起卸载。
+#   false（默认）：只移除 k8s / containerd / CNI / nerdctl / buildkit 相关内容并还原被修改的
+#     配置，系统包保留。重跑安装脚本时这些包会被判定为"同版本已装"而跳过 RPM 安装步骤。
+#   true：额外执行 dnf remove 卸载这些系统包，环境更接近"全新机器"，能完整验证 RPM 安装分支。
+#     代价是 dnf remove 可能连带卸载依赖它们的组件（例如卸载 nftables 会连带卸载 firewalld），
+#     请只在测试虚拟机上开启。
+uninstall_remove_system_pkgs: false
+
+# 卸载时把 /etc/selinux/config 写回什么值（01 安装时按 selinux_mode 写入）。
+# 需重启节点才彻底生效；卸载过程不会执行 setenforce 1，避免把 Ansible 自身的连接切断。
+uninstall_selinux_mode: enforcing
+
+# 是否恢复 firewalld / ufw 的开机自启与运行。
+#   false（默认）：01 安装时关闭了防火墙，卸载不恢复。恢复防火墙有把 Ansible 自己的 SSH 连接
+#     切断的风险，会让卸载中断在半路、节点停在半清理状态。卸载完成后如需恢复，手动执行：
+#     systemctl enable --now firewalld
+uninstall_restore_firewall: false

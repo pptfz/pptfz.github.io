@@ -10,33 +10,103 @@
   serial: 1
   any_errors_fatal: true
   become: true
+  # 与 04 play 同理：显式指定 kubeconfig，避免 kubectl 回退到 localhost:8080。
+  # 这里更必要：04 的「配置 kubectl 凭证」用 force: false，若 /root/.kube/config 残留
+  # 旧集群配置，join 阶段与最终验证会连到错误的集群。
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
   tasks:
     - name: 检查是否已加入集群（幂等：已加入则跳过 join）
       ansible.builtin.stat:
         path: /etc/kubernetes/kubelet.conf
       register: joined
 
-    # ---------- 离线 | node 节点导入所需镜像（offline_mode，join 前必须就位）----------
-    - name: 离线 | 分发 node 镜像 tar
+    - name: 离线 | 确保节点镜像目录存在（全新机器上 /tmp/k8s-install 尚未创建，find 会直接报错）
+      ansible.builtin.file:
+        path: "{{ download_dir }}/images"
+        state: directory
+        mode: "0755"
+      when: offline_mode | bool
+
+    - name: 离线 | 统计控制机上的 node 镜像 tar
+      ansible.builtin.find:
+        paths: "{{ deploy_root }}/k8s-pkgs/images-node"
+        patterns: "*.tar"
+      register: ctrl_node_tars
+      delegate_to: localhost
+      become: false
+      failed_when: false   # 目录不存在时由下面的断言给出可读报错
+      when: offline_mode | bool
+
+    - name: 离线 | 确认 node 镜像 tar 存在（目录为空直接失败，不让 join 卡在拉镜像）
+      ansible.builtin.assert:
+        that:
+          - (ctrl_node_tars.files | default([])) | length > 0
+        fail_msg: >-
+          控制机上 {{ deploy_root }}/k8s-pkgs/images-node 下没有镜像 tar，node 节点无法离线 join。
+          请确认：1) 上传的是整合包且 deploy.sh 已完整解压；2) 目录里同时存在整合包与单包时
+          已让脚本优先使用整合包；3) 重新执行 go 脚本的镜像收集步骤补齐 node 镜像。
+      when: offline_mode | bool
+
+    # 与 04 同理：镜像导入**不能**带 `not joined.stat.exists` 守卫，
+    # 否则已 join 的节点镜像丢失后重跑无法自愈。
+    # 拷贝交给 copy 模块按校验和判断（相同则不重传），导入按"tar 校验和 + 镜像数量"双保险跳过。
+    - name: 离线 | 分发 node 镜像 tar（始终执行，Ansible 逐文件比对校验和：相同则跳过不重传）
+      # 早期用"节点数量 < 控制机数量才拷贝"，数量相同但文件不同/被截断时不会修复，已废弃。
       ansible.builtin.copy:
         src: "{{ deploy_root }}/k8s-pkgs/images-node/"
         dest: "{{ download_dir }}/images/"
-      when: offline_mode | bool and not joined.stat.exists
+      when: offline_mode | bool
 
     - name: 离线 | 列出 node 镜像 tar 文件
       ansible.builtin.find:
         paths: "{{ download_dir }}/images"
         patterns: "*.tar"
       register: offline_node_image_tars
-      when: offline_mode | bool and not joined.stat.exists
+      when: offline_mode | bool
 
-    - name: 离线 | 导入 node 镜像到 k8s.io 命名空间（必须 -n k8s.io）
+    - name: 离线 | 校验 node 镜像 tar 已就位（为空立即失败）
+      ansible.builtin.assert:
+        that:
+          - (offline_node_image_tars.files | default([])) | length > 0
+        fail_msg: "{{ download_dir }}/images 下没有 node 镜像 tar，请检查 images-node 是否完整分发"
+      when: offline_mode | bool
+
+    - name: 离线 | 导入 node 镜像到 k8s.io 命名空间（已导入且未被清空则跳过，幂等可自愈）
       # 绝对路径：ansible 非登录 shell 的 PATH 不含 /usr/local/bin（04 play 同坑）
-      ansible.builtin.command: /usr/local/bin/ctr -n k8s.io images import "{{ item.path }}"
+      # 跳过条件与 04 完全一致：tar 校验和未变 且 k8s.io 现有镜像数 ≥ 导入时记录的数量；
+      # 任何不确定（标记缺失、格式异常、镜像被清空）都走重新导入，绝不误跳过。
+      ansible.builtin.shell: |
+        t="{{ item.path }}"
+        marker="${t}.imported"
+        cur="$(sha256sum "$t" 2>/dev/null | cut -d' ' -f1 || true)"
+        have="$(/usr/local/bin/ctr -n k8s.io images ls -q 2>/dev/null | wc -l | tr -d ' ' || true)"
+        case "$have" in ''|*[!0-9]*) have=0 ;; esac
+        skip=0
+        if [ -n "$cur" ] && [ -f "$marker" ]; then
+          old_sha="$(cut -d' ' -f1 "$marker" 2>/dev/null || true)"
+          old_cnt="$(cut -d' ' -f2 "$marker" 2>/dev/null || true)"
+          case "$old_cnt" in ''|*[!0-9]*) old_cnt=0 ;; esac
+          if [ "$cur" = "$old_sha" ] && [ "$have" -gt 0 ] && [ "$have" -ge "$old_cnt" ]; then
+            skip=1
+          fi
+        fi
+        if [ "$skip" -eq 1 ]; then
+          echo "跳过：$(basename "$t") 已导入（tar 校验和未变，k8s.io 现有 ${have} 个镜像）"
+          exit 0
+        fi
+        /usr/local/bin/ctr -n k8s.io images import "$t" >/dev/null \
+          || { echo "导入失败：$t" >&2; exit 1; }
+        now="$(/usr/local/bin/ctr -n k8s.io images ls -q 2>/dev/null | wc -l | tr -d ' ' || true)"
+        case "$now" in ''|*[!0-9]*) now=0 ;; esac
+        printf '%s %s\n' "$cur" "$now" > "$marker" 2>/dev/null || true
+        echo "已导入：$(basename "$t")，k8s.io 现有 ${now} 个镜像"
       loop: "{{ offline_node_image_tars.files }}"
       loop_control:
         label: "{{ item.path | basename }}"
-      when: offline_mode | bool and not joined.stat.exists
+      register: img_import
+      changed_when: img_import.stdout is search('已导入：')
+      when: offline_mode | bool
 
     - name: 在 master 上现场生成 join 命令（含新 token，见官方 kubeadm token 文档）
       ansible.builtin.command: kubeadm token create --print-join-command
@@ -64,16 +134,54 @@
   hosts: k8s_master
   any_errors_fatal: true
   become: true
+  # 同上：显式指定 kubeconfig，不依赖 /root/.kube/config 是否已配置
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
   tasks:
-    - name: 轮询等待所有节点 Ready（每 10 秒一次，超时即失败退出）
-      ansible.builtin.command: kubectl get nodes --no-headers
-      register: node_status
-      until:
-        - node_status.stdout_lines | length == groups['k8s_cluster'] | length
-        - "'NotReady' not in node_status.stdout"
-      retries: "{{ node_ready_retries }}"
-      delay: 10
+    - name: 轮询等待所有节点 Ready（脚本内轮询，超时给出完整诊断，不刷 FAILED - RETRYING）
+      # 为什么不用 retries/until：Ansible 每次失败都会打印一行 "FAILED - RETRYING"，
+      # 用尽后又只给一句 "attempts: N"，看不到任何节点状态；重跑时如果集群本来就正常，
+      # 也不会有任何"已就绪"的提示。这里把轮询放进脚本，输出全部打到 stdout，
+      # 成功时明确打印"全部 N 个节点已 Ready"，失败时打印节点详情 + kube-system Pod。
+      ansible.builtin.shell: |
+        want={{ groups['k8s_cluster'] | length }}
+        got=0
+        for i in $(seq 1 {{ node_ready_retries }}); do
+          out="$(kubectl get nodes --no-headers 2>&1)"
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "===== kubectl 无法访问 API Server（rc=${rc}），原始报错 ====="
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          got="$(printf '%s\n' "$out" | grep -c . || true)"
+          case "$got" in ''|*[!0-9]*) got=0 ;; esac
+          if [ "$got" -eq "$want" ] && ! printf '%s\n' "$out" | grep -q 'NotReady'; then
+            echo "全部 ${want} 个节点已 Ready（第 ${i} 次检查）"
+            printf '%s\n' "$out"
+            exit 0
+          fi
+          sleep 10
+        done
+        echo "===== 等待超时（{{ node_ready_retries }} 次 × 10 秒），诊断信息如下 =====" >&2
+        echo "期望节点数：${want}，实际：${got}（inventory 与实际加入的节点不一致时也会卡在这里）" >&2
+        echo "--- 节点状态 ---" >&2
+        kubectl get nodes -o wide >&2 || true
+        echo "--- 未 Ready 节点详情 ---" >&2
+        kubectl get nodes --no-headers 2>/dev/null | awk '$2!="Ready"{print $1}' | while read -r n; do
+          echo "### ${n}" >&2
+          kubectl describe node "$n" 2>&1 | tail -25 >&2 || true
+        done
+        echo "--- kube-system Pod ---" >&2
+        kubectl -n kube-system get pods -o wide >&2 || true
+        exit 1
+      register: node_ready
       changed_when: false
+      failed_when: node_ready.rc != 0
+
+    - name: 输出节点就绪结论
+      ansible.builtin.debug:
+        msg: "{{ node_ready.stdout_lines | default(['(未采集到输出)']) }}"
 
     - name: 显示集群节点状态
       ansible.builtin.command: kubectl get nodes -o wide

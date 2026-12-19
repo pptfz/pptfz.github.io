@@ -149,7 +149,10 @@
           echo "已安装，跳过"
           exit 0
         fi
-        # 离线优先：本地有收集好的 key 用本地，联网回退 pkgs.k8s.io 在线 key
+        {% if offline_mode | bool %}
+        {{ offline_rpm_install_cmd }}
+        {% else %}
+        # 联网模式：本地有收集好的 key 用本地，否则回退 pkgs.k8s.io 在线 key
         KEY_SRC="{{ download_dir }}/rpms/repomd.xml.key"
         if [ -f "$KEY_SRC" ]; then
           rpm --import "$KEY_SRC"
@@ -157,11 +160,28 @@
           rpm --import https://pkgs.k8s.io/core:/stable:/v{{ k8s_minor }}/rpm/repodata/repomd.xml.key
         fi
         dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
+        {% endif %}
       register: rpm_install
       retries: 3
       delay: 5
       until: rpm_install is succeeded
       changed_when: "'已安装，跳过' not in rpm_install.stdout"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: 校验三件套已安装（缺失立即失败并给出排查方向，避免拖到 kubeadm init 才报错）
+      ansible.builtin.shell: |
+        missing=""
+        for p in kubelet kubeadm kubectl; do
+          rpm -q "$p" >/dev/null 2>&1 || missing="$missing $p"
+        done
+        if [ -n "$missing" ]; then
+          echo "缺失包：$missing" >&2
+          echo "排查：在节点手动执行 dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disablerepo='*' --skip-broken 观察输出" >&2
+          echo "若因依赖缺失被 --skip-broken 跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机重新收集该目标系统的包" >&2
+          exit 1
+        fi
+        echo "三件套已安装：$(rpm -q kubelet kubeadm kubectl | tr '\n' ' ')"
+      changed_when: false
       when: ansible_facts['os_family'] == 'RedHat'
 
     # ==================== Debian 系（Ubuntu）====================
@@ -233,6 +253,27 @@
       ansible.builtin.command: apt-mark hold kubelet kubeadm kubectl
       when: ansible_facts['os_family'] == 'Debian'
       changed_when: false
+
+    - name: 离线 | 校验三件套已由 01 号 play 从本地 DEB 装好（Debian 系）
+      # 离线模式下上面 Debian 分支的 apt 安装任务全部被 not offline_mode 跳过：
+      # 三件套由 01 号 play 的「从本地 DEB 安装」一次性装完（收集端 debs/ 已含
+      # kubelet/kubeadm/kubectl）。这是一个隐式依赖，这里显式校验，缺失时直接指向 01，
+      # 避免拖到下面的 kubeadm version 才报一个不指向根因的错。
+      ansible.builtin.shell: |
+        missing=""
+        for p in kubelet kubeadm kubectl; do
+          dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $p"
+        done
+        if [ -n "$missing" ]; then
+          echo "缺失包：$missing" >&2
+          echo "排查：离线模式下三件套由 01 号 play 从 {{ download_dir }}/debs/*.deb 安装；" >&2
+          echo "      在节点手动执行 apt-get install -y --no-download --no-install-recommends {{ download_dir }}/debs/*.deb 观察输出" >&2
+          echo "      若因依赖缺失被跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机重新收集该目标系统的包" >&2
+          exit 1
+        fi
+        echo "三件套已安装：$(dpkg-query -W -f='${Package}-${Version} ' kubelet kubeadm kubectl)"
+      changed_when: false
+      when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 
     # ==================== 通用验证 ====================
     - name: nftables 模式读取 nft 用户态版本（所有节点）

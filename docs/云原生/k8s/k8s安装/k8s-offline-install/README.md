@@ -81,6 +81,9 @@ go run k8s-offline-install.go
 - DaoCloud 通过标准 Registry manifest 和匿名 Bearer Token 检查目标架构是否真实存在，不只是检查 tag。
 - UCloud 通过 `GetImageTag` 检查 tag，并在 API 调用前阻止 ARM64。
 - 全部检测通过后，输入 `y` 才会调用本机 Docker 下载、恢复原始镜像名并按 master/node 打包。
+- **拉取自动重试**：单个镜像 `docker pull` 失败（镜像站回源中断，典型报错 `short read: expected N bytes but got M: unexpected EOF`）会按 5s → 15s → 30s 间隔重试 3 次，共 4 次尝试。
+- **单镜像失败不中断整轮**：失败的镜像记录在案，继续拉取后面的镜像，结束时汇总"完成 N/M、失败清单"。
+- **断点续跑**：已完整导出的镜像 tar（先写 `.part` 再改名，避免半截文件被误判为完成）保留在 `k8s-accelerated-images-linux-<arch>.tmp/`；重新运行本步骤会自动跳过它们，只补拉失败的镜像。全部成功后才整体改名为正式目录并生成 `.tar.gz` 与 `.sha256`。
 
 ### 2.3 选择 3：按上次配置下载安装包
 
@@ -147,6 +150,26 @@ OFFLINE_OS_IMAGE=registry.example.com/os/kylin:v10-sp2 \
 ### 3.3 Ansible wheel 收集
 
 Ansible 只安装在控制机，master/node 不需要安装；且**不再以 RPM/DEB 形式打进离线包**（避免与客户机已装系统包发生版本冲突）。收集阶段在本机原生架构的 Linux 容器里执行 `pip download`，通过多 `--platform` 标签强制目标架构（如 arm64 容器产出 x86_64 wheel），把 Ansible 及全部 Python 依赖下载为 wheel，存入安装包的 `ansible-pip-pkgs/`。二进制 wheel（cryptography、cffi 等）的平台标签与客户控制机架构一致，与收集机架构无关。服务器端 `k8s-offline-deploy.sh` 检测已有 Ansible 可用时直接复用；否则在 Python 虚拟环境中离线安装，不污染系统 Python。
+
+### 3.4 多系统覆盖现状
+
+playbook 按 `ansible_facts['os_family']` 分 RedHat / Debian 两套分支，01 号 play 第一步就 assert 只支持这两系（不认识的系统立即中止，不会装到一半）。
+
+| 目标系统 | 收集 | 部署 | 卸载 | 现状 |
+|---|---|---|---|---|
+| Rocky 10（arm64） | ✅ | ✅ | ✅ | **已实跑**：部署 + 卸载 + 重跑卸载均一次通过 |
+| Rocky / Alma / RHEL 8、9 | ✅ | ✅ | ✅ | 与 Rocky 10 同一套 RPM 分支，未逐版本实跑 |
+| 银河麒麟 V10 SP1 / SP2 / SP3 / SP3 2403 | ✅ | ⚠️ | ⚠️ | 依赖麒麟被 ansible 判定为 `os_family=RedHat`，**未实跑** |
+| Ubuntu 24.04 / 22.04、Debian 12 | ✅ | ⚠️ | ⚠️ | DEB 分支已补齐（见下），**未实跑** |
+
+Debian 系与麒麟在首次实跑时必须确认的点：
+
+- **麒麟 `os_family`**：01 号 play 的 assert 只放行 `RedHat` / `Debian`。麒麟服务器版若被判成别的 `os_family`，会在第一步就中止（不会装坏，但要知道原因）。核对方法：节点上执行 `ansible -i inventory.ini all -m setup -a 'filter=ansible_os_family'`。
+- **离线 DEB 安装的基础系统包过滤**：收集端用 `apt-rdepends` 抓的是完整递归依赖闭包，`debs/` 里会带 `systemd` / `libc6` / 内核镜像。01 号 play 的 DEB 分支已跳过 `systemd*`、`libsystemd*`、`libc6*`、`linux-image-*`、`linux-headers-*`、`linux-modules-*`、`linux-base`、`init`、`initscripts`、`dpkg`、`apt*`（RPM 分支对应跳过 `systemd` / `systemd-*` / `kernel` / `kernel-*`）。跳过导致的依赖不满足由 `apt-get` 明确报错，不会静默装一半。
+- **`/bin/sh` 是 dash**：Debian 系 `/bin/sh` 指向 dash，不支持 here-string（`<<<`）与 `set -o pipefail`。playbook 内所有 `shell` 任务已按 POSIX 校验（`dash -n` 全通过），新增 shell 任务请同样用 `dash -n` 过一遍，不要引入 `<<<`、`[[ ]]`、数组、进程替换。
+- **离线 DEB 的三件套来自 01 号 play**：03 号 play 的 apt 安装任务全部带 `not offline_mode` 跳过，离线模式下三件套由 01 号 play 一次性从 `debs/*.deb` 装完；03 号 play 有显式校验任务，缺失时直接指向 01。
+- **nftables 模式的内核下限**：所有系统都要求内核 ≥ 5.13（kube-proxy nftables 官方要求），01 号 play 会 assert。
+- **卸载的归属保护**：99.6 / 99.6.1 删除文件前用 `rpm -qf`（RPM 系）或 `dpkg -S`（DEB 系）确认不属于系统包，属于系统包的一律保留；DEB 系早先没有 dpkg 分支，`/opt/cni` 这类由 `kubernetes-cni` deb 拥有的目录会被无条件删除。
 
 ## 4. 安装包内容
 
@@ -304,7 +327,7 @@ bundle 内部平铺包含两个单包及各自 SHA256，并内嵌 `k8s-offline-d
 - `k8s-offline-bundle-*.tar.gz.sha256`
 - `k8s-offline-deploy.sh`
 
-无需手工解压 bundle：脚本自动校验整合包，临时解出内部两个单包和 playbook 使用，结束清理临时目录；如果已经手工解开（bundle 内含 `k8s-offline-deploy.sh` 和 `playbook/`），也能直接使用两个单包。
+无需手工解压 bundle：脚本自动校验整合包，临时解出内部两个单包和 playbook 使用，结束清理临时目录；如果已经手工解开（bundle 内含 `k8s-offline-deploy.sh` 和 `playbook/`），也能直接使用两个单包。**同一目录里整合包与单包同时存在时，脚本优先使用整合包**（内含本次打包时的最新 playbook 与部署脚本），单包会被忽略并给出提示——这样可避免"资源是新的、playbook 却是旧版"的错配。
 
 脚本自动检查**脚本所在目录**和**执行时当前目录**，支持其中的 `archives/` 子目录，以及下一级 `k8s-offline-packages-*-linux-*` 版本归档目录。在 `archives/<版本归档目录>/` 中找到压缩包时，部署目录是 `archives/` 的上级，资源解压到该部署目录的 `k8s-pkgs/`，机器清单也生成在这里，不会混入压缩包目录。上传 bundle 时无需手工解开，脚本会校验整合包、临时读取并校验内部两个单包，结束后清理临时目录；如果已经手工解开，也能直接使用两个单包。也可用 `K8S_OFFLINE_DIR=/实际目录` 显式指定查找起点。
 
@@ -333,6 +356,23 @@ k8s_nodes
 ```
 
 同时核对 `group_vars/all.yml`：`offline_mode: true`，Kubernetes、pause、containerd、runc、CNI、nerdctl 和代理模式必须与本次离线包一致。脚本只检查，不会改写该配置。检测到已有 `k8s-pkgs/` 或 `inventory.ini` 时会询问是否覆盖：输入 `y` 使用本次压缩包或新模板替换，并保留带时间戳的 `.backup.*` 备份；直接回车或输入 `n` 则保留原文件。保留的资源版本或内容与本次压缩包不一致时仍会停止，避免混用。
+
+**首次执行不会误报覆盖确认。** 整合包内嵌 `playbook/inventory.ini` 模板，脚本在清单缺失时先同步该模板，随后直接使用，不再把它当成"用户已有清单"弹覆盖确认；只有部署目录里确实存在历史 `inventory.ini`（你自己手改过的）才会询问。
+
+**离线时钟自动校正（内网无 NTP）。** kubeadm 签发的证书默认有效期 1 年，时钟偏差过大会导致证书"尚未生效/已过期"、etcd 租约与 token 校验异常，集群起不来。内网机器没有 NTP 可用，因此脚本以**离线包自身的时间戳**（打包/上传时保留的 mtime，取脚本、整合包/单包、已解压 `offline-packages.yaml` 的最大值）为参考：
+
+- **控制机校时**：主流程最开始执行。本机时间比参考时间慢超过容忍值（默认 60 秒）时给出警告并校正——交互终端会询问 `[Y/n]`，非交互场景下偏差 ≥1 天自动校正、不足 1 天只警告不擅自改时间。校正优先用 `timedatectl set-time`（并先 `set-ntp false` 防止被错误时间源拉回），回退 `date -s`；无 root/sudo 时直接报错并给出手动命令。
+- **节点时钟一致性**：`--deploy` 时在 SSH 连通性检查之后、playbook 之前，用 `ansible all -m shell -a 'date +%s'` 采集各节点时间，偏差超限的节点统一校正为控制机时间（`date -s` + `-b` become），校正后复查一次；仍不一致则停止部署并列出节点，避免带着时钟偏差装集群。
+- **解压刷屏过滤**：本机时间早于压缩包内文件时间戳时，GNU tar 会逐文件打印 `is N s in the future`；脚本过滤这类输出，汇总成一条时钟偏差警告，其余真实解压错误照常输出，退出码不变。
+- **可调项**：`K8S_OFFLINE_CLOCK_TOLERANCE=秒`（默认 60）；`K8S_OFFLINE_SKIP_TIME_SYNC=1` 完全跳过（不建议）。
+
+**playbook 层同样自愈。** `01-prepare.yml` 开头会采集控制机时间戳、关闭 NTP/chrony（离线环境 chronyd 只会把校正后的时间反复拉回），并把偏差超过 60 秒的节点校正为控制机时间；因此即使不经过部署脚本直接跑 playbook，时钟也不会再拖垮后续步骤。
+
+**离线本地 RPM 安装加固（`offline_rpm_install_cmd`，01/03 两个 play 共用）。** 针对实测踩到的两类失败：
+
+- **GPG 公钥导入失败**（`Policy rejects ...: No binding signature at time`）：根因是系统时间不准，时钟校正后即可正常；为防万一，导入失败时自动降级为 `--nogpgcheck` 并打印警告，不再让整个安装卡死。
+- **dnf 报 "The operation would result in removing the following protected packages: systemd, systemd-udev"**：离线包里的 systemd/kernel 系 RPM 与节点已装版本冲突，dnf 因受保护包机制整体拒绝。现在安装前按包名跳过 `systemd*`、`kernel*`，其余照常安装。
+- 同时加 `--disablerepo='*'` 彻底不访问网络（避免元数据超时拖慢），仍有冲突时用 `--skip-broken` 兜底重试一次。
 
 配置完成后正式部署：
 
@@ -422,6 +462,85 @@ ansible all -i inventory.ini -m ping
 ansible-playbook -i inventory.ini site.yml --syntax-check
 ansible-playbook -i inventory.ini site.yml
 ```
+
+### 离线部署自愈与加固项（保证一次执行通过）
+
+playbook 与部署脚本已内置以下自愈逻辑，离线环境无需人工介入：
+
+| 环节 | 加固内容 |
+| --- | --- |
+| 节点时钟 | 01 最先用控制机时间校正各节点（偏差 >60s 才改，>120s 直接失败），并关闭 NTP/chrony 防止时间被拉回；控制机时间用 `lookup('pipe')` 取值，不依赖 `run_once` 结果广播 |
+| 本地 RPM 安装 | 01/03 共用 `offline_rpm_install_cmd`：公钥导入失败（时间不准导致 `No binding signature at time`）自动降级 `--nogpgcheck`；按包名跳过 `systemd*`/`kernel*` 避开 dnf 受保护包整体拒绝；`--disablerepo='*'` 彻底不联网；仍冲突时 `--skip-broken` 兜底 |
+| SELinux | `selinux_mode` 支持 `permissive`/`disabled`（kubeadm 只要求不得为 enforcing），当前会话由 `setenforce 0` 兜底，写入 `/etc/selinux/config` 持久化 |
+| Pod 网段 | 04 分发插件清单后**自动改写**为 `pod_cidr`：calico 取消 `CALICO_IPV4POOL_CIDR` 注释并替换、flannel 替换 `net-conf.json` 的 `Network`，改写后再精确校验。离线包内是未改动的官方清单（calico 默认 192.168.0.0/16 且为注释状态），不自动改写会直接校验失败或 Pod 拿不到地址 |
+| containerd 配置 | 每次用 `containerd config default` **重新生成**再改写 `SystemdCgroup` 与 `sandbox_image`（存在则 sed 原地替换、不存在则按行号插入到正确段），逐项校验；不用 `lineinfile`（匹配不到时会追加到文件末尾，落进错误的 TOML 子表造成"看着改了、实际没生效"） |
+| kubectl 凭证 | 04、05 两个 play 均在 play 级指定 `KUBECONFIG=/etc/kubernetes/admin.conf`，避免 `init` 后 `/root/.kube/config` 尚未就绪时 kubectl 回退 `localhost:8080`，也避免 join/最终验证连到残留的旧集群配置 |
+| 镜像就位校验 | 04/05 在导入镜像前先断言 tar 数量 > 0，缺失立即失败并给出排查方向，不让 `kubeadm init/join` 卡在拉镜像 |
+| 整合包优先 | 部署目录里同时存在整合包与两个单包时**优先使用整合包**（内含最新 playbook 与部署脚本），单包忽略并提示；避免"资源是新的、playbook 是旧版" |
+| 镜像收集 | 单镜像 pull 失败自动重试（4 次，5s/15s/30s 退避）、失败不中断整轮、`.part` + rename 原子落盘、staging 断点续跑，已导出的镜像自动跳过 |
+
+### 重复执行（幂等）行为
+
+整条 `site.yml` 可以在**全新机器**和**已装好的集群**上反复执行。已做过的步骤会跳过或明确提示，
+不会扰动正在运行的集群；状态被破坏（镜像丢失、containerd 重装、配置被改坏）时能自愈。
+
+| 环节 | 重复执行时的行为 |
+| --- | --- |
+| 节点时钟 | 已入群节点（存在 `/etc/kubernetes/kubelet.conf`）**不校正时间、也不做 120s 硬校验**，只打印偏差——跳变系统时间会让运行中集群的证书校验、token 有效期、日志时间戳全部错乱。未入群节点照旧校正 + 严格校验 |
+| 本地 RPM | 逐个包比对完整 NEVRA，同版本已装的直接不传给 dnf；全部已装时**连 dnf 都不拉起**（脚本直接 `exit 0`，PLAY RECAP 显示 ok） |
+| containerd 配置 | 每次重新生成配置，但记录改写前后 sha256 指纹：**内容没变就不重启 containerd**（无条件 restart 会杀掉所有容器）；服务文件被更新时仍会重启 |
+| cgroup 驱动一致性 | 不看"本次配置是否变化"，而是按**运行期证据**判断：containerd 为 systemd 驱动时，`/sys/fs/cgroup` 下必须存在 `kubepods.slice`。一致 → 不重启 kubelet；不一致（包括上一轮跑成错配的集群）→ 重启 kubelet 并轮询校验 60 秒，未切换直接失败并打印 kubelet 状态/日志/配置 |
+| 镜像 tar 分发 | 交给 `copy` 模块按 sha256 逐文件判断：内容一致 → ok（不重传）；文件缺失/被截断/版本变化 → 传输。早期"按数量比较"的守卫已废弃（数量相同但文件不同时不会修复） |
+| 镜像导入 | 用「tar sha256 + 导入后 k8s.io 镜像数量」双保险跳过：tar 变了、或 containerd 被重装/镜像被清空（数量回落）、或标记文件缺失/损坏 → **一律重新导入**，任何不确定都走"重做"，绝不误跳过 |
+| kubeadm init / join | 以 `/etc/kubernetes/admin.conf`、`/etc/kubernetes/kubelet.conf` 为幂等守卫，已初始化/已加入则跳过 |
+| calico 清单改写 | 改写前后比对 md5，内容未变则报 ok 而不是每次都 changed |
+| 节点就绪等待 | 轮询逻辑放进脚本内部：成功时明确打印"全部 N 个节点已 Ready"，失败时打印节点详情 + 未 Ready 节点 `describe` + kube-system Pod；不再刷 `FAILED - RETRYING` |
+
+### 完全卸载（不恢复虚拟机快照，重新验证一次完整安装）
+
+```bash
+bash k8s-offline-deploy.sh --uninstall
+# 等价于：cd 部署目录 && ansible-playbook -i inventory.ini uninstall.yml
+```
+
+`playbook/uninstall.yml` → `playbook/plays/99-uninstall.yml`（24 个任务）会撤销 `site.yml` 做过的全部操作：
+
+| 阶段 | 内容 |
+| --- | --- |
+| 集群状态 | `kubeadm reset -f`（停止 kubelet、删除 `/etc/kubernetes`、`/var/lib/kubelet`、`/var/lib/etcd`、`/etc/cni/net.d`，并只清理 KUBE-/CNI- 前缀的 iptables 链，保留用户自有规则） |
+| 服务 | 停止并禁用 `kubelet`、`containerd` |
+| 网络 | 删除 CNI 遗留网卡（`cali*`、`tunl0`、`vxlan.calico`、`flannel*`、`cni0`）；兜底清理 KUBE-/CNI-/CALICO- 前缀的 iptables 链与跳转规则、清空 ipvs |
+| 软件包 | 卸载 `kubelet` / `kubeadm` / `kubectl` / `kubernetes-cni` / `cri-tools`（`dnf remove` 失败时降级 `rpm -e --nodeps`，卸载后逐包复核，仍残留则该节点判定失败） |
+| 运行时文件 | 删除 containerd / ctr / nerdctl / buildkit / runc / CNI 插件二进制（按**家族前缀**匹配 `/usr/local/bin`、`/usr/local/sbin` 下全部文件，覆盖版本漂移）、`/etc/crictl.yaml`、`/etc/containerd`、`/opt/cni`、`/usr/local/libexec/cni`、`/usr/local/share/doc/nerdctl*`。**删除前先用 `rpm -qf` 确认文件不属于任何系统包，属于系统包的一律保留**；目录级清理会遍历整棵树确认无任何 rpm 拥有的文件才删 |
+| systemd 单元 | 按 systemd 的**四个搜索路径**逐个清理 `containerd` / `containerd-shim` / `buildkit` / `buildkitd` / `stargz-snapshotter` / `kubelet` 的 `.service` 与 `.service.d` drop-in 目录，以及 `*.wants/` 下的开机自启软链；末尾清掉 nerdctl-full 留下的空 `/usr/local/lib/systemd`。**必须覆盖 `/usr/local/lib/systemd/system`**：nerdctl-full 完整包自带 `lib/systemd/system/{containerd,buildkit,stargz-snapshotter}.service`，02 解压到 `/usr/local` 后落在该目录，而它在 systemd 搜索路径内且优先级高于 `/usr/lib/systemd/system`——只删 `/usr/lib` 那份，`systemctl cat containerd.service` 仍会解析成功 |
+| 数据目录 | `/var/lib/{containerd,kubelet,etcd,nerdctl,buildkit,cni,dockershim,calico}`、`/run/containerd`、`/etc/cni/net.d`、`/etc/kubernetes`，随后 `systemctl daemon-reload` |
+| 配置还原 | `/etc/hosts` 的集群解析块、`/etc/fstab` 的 swap 行（按 fstab 第 3 字段精确还原，只还原被 01 注释掉的行，用户原本就注释的保持注释）并 `swapon -a`、`/etc/modules-load.d/k8s.conf`、`/etc/sysctl.d/k8s.conf`、`/root/.kube`、`/root/.bashrc` 的 kubectl 补全块、k8s 仓库配置 |
+| 中转目录 | 删除节点上的 `{{ download_dir }}`（`/tmp/k8s-install`） |
+| 收尾核对 | 打印卸载前后现状对照，并做**残留检查**：关键路径、二进制、服务单元任一残留即判定该节点卸载失败并列出残留项。服务单元用 `systemctl cat` 做**语义检查**（四个搜索路径里任一有文件都会命中），命中时打印 `systemctl cat` 的来源文件注释行，便于定位到底哪份没删掉 |
+
+> 卸载**全程无交互确认**：准备阶段只做「定位压缩包 → 从整合包同步 playbook → 装 Ansible」，不覆盖 `k8s-pkgs`、不重建 `inventory.ini`、不校正任何时钟。
+>
+> 整合包只读取**部署脚本与 `playbook/`**（用 `tar --exclude` 跳过约 1GB 的安装包与镜像包，不做 sha256 校验）——卸载全程不读这两个资源包，整包解压是白等。gzip 流不可随机寻址，所以仍需把整个压缩流读完（CPU 解压、不落盘），省掉的是 1GB 磁盘写入、1GB 临时空间和一遍全量 sha256。已解压过的部署目录可以直接复用 `inventory.ini`。
+
+设计约束：
+
+- **可重复执行**：每一步先判断再动手，已清理过的节点再跑一遍不会报错。
+- **失败不阻断其它节点**（`any_errors_fatal: false`）：卸载要尽量把每台都清干净，一台出问题不能挡住其它台；最后由残留检查逐台报告。
+- **不切断 Ansible 自身的连接**：全程不启用防火墙、不执行 `setenforce 1`。
+
+行为开关（`playbook/group_vars/all.yml`）：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `uninstall_remove_system_pkgs` | `false` | 是否连同离线包安装的系统包（nftables / chrony / bash-completion 等）一起卸载。`true` 时环境更接近"全新机器"、能完整验证 RPM 安装分支，但 `dnf remove` 可能连带卸载依赖它们的组件（例如卸载 nftables 会连带卸载 firewalld），只在测试虚拟机上开启 |
+| `uninstall_selinux_mode` | `enforcing` | `/etc/selinux/config` 写回什么值（01 安装时按 `selinux_mode` 写入）。需重启节点才彻底生效 |
+| `uninstall_restore_firewall` | `false` | 是否恢复 firewalld / ufw。默认不恢复：恢复防火墙有把 Ansible 自己的 SSH 连接切断的风险，会让卸载中断在半路、节点停在半清理状态。卸载完成后手动 `systemctl enable --now firewalld` 即可 |
+
+无法撤销、需要人工知悉的三项：
+
+- **主机名**：01 按 inventory 设置过，原始主机名无记录，卸载不还原（重装会再设一次）。
+- **系统时间**：01 校正过节点时间，时间本身无法"撤销"。
+- **SELinux 运行态**：配置已写回，但卸载过程不执行 `setenforce 1`，需重启节点才彻底生效。
 
 ## 6. 加速源与 UCloud 凭据
 
