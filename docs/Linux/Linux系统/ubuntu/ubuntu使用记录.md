@@ -134,6 +134,31 @@ netplan apply
 
 #### 执行 `netplan apply` 有警告
 
+:::tip 说明
+
+这个是 `netplan` 的bug，在 https://github.com/canonical/netplan/pull/421 中修复
+
+ubuntu22.04在以下版本中修复，可查看 https://www.mail-archive.com/ubuntu-bugs%40lists.ubuntu.com/msg6112379.html?utm_source=chatgpt.com
+
+```shell
+netplan.io 0.107.1-3ubuntu0.22.04.2
+```
+
+
+
+可执行 `dpkg -l netplan.io` 查看安装的版本
+
+```shell
+Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
+|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)
+||/ Name           Version                  Architecture Description
++++-==============-========================-============-===========================================================
+ii  netplan.io     0.106.1-7ubuntu0.22.04.4 arm64        YAML network configuration abstraction for various backends
+```
+
+:::
+
 ```shell
 WARNING:root:Cannot call Open vSwitch: ovsdb-server.service is not running.
 ```

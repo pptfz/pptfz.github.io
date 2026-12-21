@@ -3,6 +3,12 @@ image_acceleration:
   daocloud:
     enabled: true
     acceleration_domain: "m.daocloud.io"
+  ghproxy:
+    # gh-proxy.org 免费公益加速：前缀代理模式（与 DaoCloud 同构），地址固定为 gh-proxy.org/docker/<原始镜像>
+    # 支持 Docker Hub / GCR / GHCR / registry.k8s.io / k8s.gcr.io / quay.io 等主流仓库，AMD64/ARM64 均可
+    # 站点文档：https://gh-proxy.com/docs/docker-mirror（gh-proxy.com 与 gh-proxy.org 为同一服务）
+    enabled: true
+    acceleration_domain: "gh-proxy.org"
   ucloud:
     enabled: true
     acceleration_domain: "uhub.service.ucloud.cn"

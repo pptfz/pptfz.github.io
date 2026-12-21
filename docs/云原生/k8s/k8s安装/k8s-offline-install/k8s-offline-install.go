@@ -161,22 +161,35 @@ func kubeProxyPolicy(v *Version) (mode, reason, systemPackage string) {
 }
 
 func resolveKubeProxyPolicy(v *Version) (mode, reason, systemPackage string, err error) {
+	return resolveKubeProxyPolicyState(nil, v)
+}
+
+// resolveKubeProxyPolicyState 在自动策略基础上叠加两层用户选择：
+// ① KUBE_PROXY_MODE 环境变量（非交互）② GenerationState.KubeProxyMode（向导选择）。
+// 均未设置时按 Kubernetes 版本自动推荐（v1.33+ nftables GA → nftables）。
+func resolveKubeProxyPolicyState(state *GenerationState, v *Version) (mode, reason, systemPackage string, err error) {
 	if v == nil {
 		return "", "", "", fmt.Errorf("缺少 Kubernetes 版本，无法判断 kube-proxy 模式")
 	}
 	mode, reason, systemPackage = kubeProxyPolicy(v)
-	override := strings.ToLower(strings.TrimSpace(os.Getenv("KUBE_PROXY_MODE")))
-	if override == "" || override == "auto" {
-		return mode, reason, systemPackage, nil
+	userMode, isUser := effectiveKubeProxyMode(state, v)
+	if isUser && userMode != "" {
+		if userMode == "nftables" && v.Minor < 31 {
+			return "", "", "", fmt.Errorf("K8s %s 的 nftables 尚处于 Alpha 或不可用；自动配置仅从 v1.31 起支持，请使用 auto/iptables", v.Raw)
+		}
+		override := strings.ToLower(strings.TrimSpace(os.Getenv("KUBE_PROXY_MODE")))
+		if override == userMode {
+			reason = "用户通过 KUBE_PROXY_MODE 显式覆盖自动策略"
+		} else if userMode != mode {
+			reason = fmt.Sprintf("用户在向导中选择 %s（该版本自动推荐为 %s，两种模式官方均支持）", userMode, mode)
+		} else {
+			reason = fmt.Sprintf("用户在向导中确认使用自动推荐的 %s", userMode)
+		}
+		// 模式与系统包同名（iptables/iptables、nftables/nftables），必须同步覆盖，
+		// 否则用户选 iptables 时 RPM 仍按自动策略装 nftables 包
+		mode, systemPackage = userMode, userMode
 	}
-	if override != "iptables" && override != "nftables" {
-		return "", "", "", fmt.Errorf("KUBE_PROXY_MODE 只支持 auto/iptables/nftables，收到：%s", override)
-	}
-	if override == "nftables" && v.Minor < 31 {
-		return "", "", "", fmt.Errorf("K8s %s 的 nftables 尚处于 Alpha 或不可用；自动配置仅从 v1.31 起支持，请使用 auto/iptables", v.Raw)
-	}
-	reason = "用户通过 KUBE_PROXY_MODE 显式覆盖自动策略"
-	return override, reason, map[string]string{"iptables": "iptables", "nftables": "nftables"}[override], nil
+	return mode, reason, systemPackage, nil
 }
 
 func kubeadmConfigAPIVersion(v *Version) string {
@@ -242,7 +255,10 @@ type GenerationState struct {
 	PluginManifest       string `yaml:"plugin_manifest,omitempty"`
 	AccelerationProvider string `yaml:"acceleration_provider"`
 	PackageTarget        string `yaml:"package_target,omitempty"`
-	GeneratedAt          string `yaml:"generated_at"`
+	// KubeProxyMode 记录用户在向导中对 kube-proxy 模式的显式选择
+	// （nftables/iptables）。空 = 未选择过，走按版本自动推荐的默认值。
+	KubeProxyMode string `yaml:"kube_proxy_mode,omitempty"`
+	GeneratedAt   string `yaml:"generated_at"`
 }
 
 // PackageTarget 描述客户节点的实际操作系统。依赖包必须在同系统、同主版本、
@@ -275,6 +291,7 @@ type OfflinePackagePlan struct {
 	RuncVersion             string            `yaml:"runc_version"`
 	CNIVersion              string            `yaml:"cni_plugins_version"`
 	NerdctlVersion          string            `yaml:"nerdctl_version"`
+	ComponentCompatNote     string            `yaml:"component_compat_note,omitempty"`
 	Plugin                  string            `yaml:"plugin"`
 	PluginVersion           string            `yaml:"plugin_version"`
 	Resources               []PackageResource `yaml:"resources"`
@@ -334,6 +351,25 @@ func saveGenerationState(state *GenerationState) error {
 func sameGeneration(state *GenerationState, arch, version, plugin, provider string) bool {
 	return state != nil && state.Arch == arch && state.KubernetesVersion == version &&
 		state.Plugin == plugin && state.AccelerationProvider == provider
+}
+
+// effectiveKubeProxyMode 计算本次实际生效的 kube-proxy 模式：
+// 优先级：KUBE_PROXY_MODE 环境变量（非交互覆盖）> state 里用户上次的选择 > 按版本自动推荐。
+// 返回 (mode, isUserChoice)；isUserChoice 区分"用户显式选了"和"自动推荐"，
+// 用于提示语与 reason 文案。
+func effectiveKubeProxyMode(state *GenerationState, v *Version) (string, bool) {
+	override := strings.ToLower(strings.TrimSpace(os.Getenv("KUBE_PROXY_MODE")))
+	if override == "iptables" || override == "nftables" {
+		if override == "nftables" && v != nil && v.Minor < 31 {
+			return "", false // 非法组合由 resolveKubeProxyPolicy 统一报错
+		}
+		return override, true
+	}
+	if state != nil && (state.KubeProxyMode == "iptables" || state.KubeProxyMode == "nftables") {
+		return state.KubeProxyMode, true
+	}
+	mode, _, _ := kubeProxyPolicy(v)
+	return mode, false
 }
 
 func generationOutputsExist(provider string) bool {
@@ -888,6 +924,57 @@ func inputVersion(r *bufio.Reader, arch string) (*Version, error) {
 	return nil, fmt.Errorf("版本输入连续失败")
 }
 
+// chooseKubeProxyMode 在向导中让用户确认 kube-proxy 模式：
+// 先展示该 Kubernetes 版本的自动推荐（v1.33+ nftables GA → nftables，
+// 更早版本 iptables），用户可直接回车采纳推荐，或显式改选 iptables
+// （v1.31+ 官方同样支持，兼容旧习惯/特殊环境）。返回空串表示未选择，
+// 后续按自动推荐执行。
+func chooseKubeProxyMode(r *bufio.Reader, v *Version) (string, error) {
+	advMode, advReason, _ := kubeProxyPolicy(v)
+	fmt.Fprintf(os.Stderr, ">>> K8s %s 的 kube-proxy 自动推荐模式：%s\n", v.Raw, cOut(cGreen, advMode))
+	fmt.Fprintf(os.Stderr, "    依据：%s\n", cOut(cGray, advReason))
+	options := []string{advMode}
+	other := "iptables"
+	if advMode == "iptables" {
+		other = "nftables"
+	}
+	// 自动推荐 nftables 时，iptables 作为第 2 选项（兼容选择，官方支持）；
+	// 自动推荐 iptables（老版本）时不提供 nftables 选项（不可用/不稳）。
+	if advMode == "nftables" {
+		options = append(options, "iptables")
+	}
+	otherNote := ""
+	if other == "iptables" {
+		otherNote = "（兼容模式，官方同样支持；适合习惯 iptables 或特殊网络环境）"
+	}
+	fmt.Println(cOut(cBold, "请选择 kube-proxy 模式（回车采纳推荐）："))
+	for i, m := range options {
+		tag := "（推荐）"
+		if i > 0 {
+			tag = otherNote
+		}
+		fmt.Printf("  %s %s%s\n", cOut(cGreen, fmt.Sprintf("%d.", i+1)), cOut(cCyan, m), tag)
+	}
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		in := strings.ToLower(promptLine(r, fmt.Sprintf("请输入序号或模式名（回车默认 %s，b=返回版本选择）: ", advMode)))
+		if isBackInput(in) {
+			return "", errNavigateBack
+		}
+		if in == "" {
+			return advMode, nil
+		}
+		for i, m := range options {
+			if in == m || in == fmt.Sprintf("%d", i+1) {
+				return m, nil
+			}
+		}
+		if attempt < maxRetries {
+			fmt.Fprintln(os.Stderr, cErr(cYel, "输入无效，请选择列表中的模式"))
+		}
+	}
+	return "", fmt.Errorf("kube-proxy 模式选择连续失败")
+}
+
 // choosePlugin 插件选择：注册表动态生成选项，回车默认第一个，输入 b 返回版本选择。
 func choosePlugin(r *bufio.Reader) (Plugin, error) {
 	fmt.Printf("%s\n", cOut(cBold, "请选择网络插件："))
@@ -1110,7 +1197,111 @@ func packageComponentVersion(envName, fallback string, keepV bool) (string, erro
 	return value, nil
 }
 
-func buildOfflinePackagePlan(v *Version, arch string, plugin *PluginResult, target PackageTarget) (*OfflinePackagePlan, error) {
+// ==================== 组件版本与 K8s 兼容性校验 ====================
+// 依据（2026-12 核实）：
+//   - containerd 官方 RELEASES.md Kubernetes Support 矩阵：
+//     K8s 1.32→2.0.1+，1.33→2.0.4+，1.34→2.0.6+，1.35→2.1.5+，1.36→2.2.0+，
+//     1.37→2.4.0+ 或 2.3.0+；
+//   - SIG Node 决议：containerd v1.y 的最后支持版本是 K8s v1.35，v1.36.0 起移除支持；
+//   - containerd 2.0 移除 CRI v1alpha2，K8s 1.25 起 kubelet 只使用 CRI v1，
+//     因此 containerd 2.x 不能配 K8s ≤ 1.24（硬性不兼容，非推荐问题）。
+// 校验失败即报错退出，不静默放行——离线包一旦打错，交付后无在线修复机会。
+
+// containerdMinorSupport 返回该 K8s 小版本对应的 containerd 最低推荐版本与说明。
+// minor 为 K8s Minor（如 38）。返回空串表示该 K8s 版本没有官方矩阵条目（越界）。
+func containerdMinorSupport(minor int) (minVersion, note string) {
+	switch {
+	case minor < 25:
+		return "", "K8s 1.24 及更早版本已超出本工具支持范围（kubelet CRI v1 边界），请选择 v1.25+"
+	case minor <= 31:
+		// 官方矩阵未覆盖 1.25-1.31 的最低线，硬边界只有 CRI v1（containerd 1.6.15+）；
+		// 1.7.24+ 为矩阵中 1.32/1.33 的可选项，作为此区间的稳妥推荐。
+		return "1.6.15", "K8s 1.25-1.31 官方矩阵未列最低线；CRI v1 要求 containerd 1.6.15+，建议 1.7.24+ 或 2.0+"
+	case minor == 32:
+		return "2.0.1", "官方矩阵：K8s 1.32 → containerd 2.0.1+"
+	case minor == 33:
+		return "2.0.4", "官方矩阵：K8s 1.33 → containerd 2.0.4+"
+	case minor == 34:
+		return "2.0.6", "官方矩阵：K8s 1.34 → containerd 2.0.6+"
+	case minor == 35:
+		return "2.1.5", "官方矩阵：K8s 1.35 → containerd 2.1.5+（containerd v1.y 的最后支持版本）"
+	case minor == 36:
+		return "2.2.0", "官方矩阵：K8s 1.36 → containerd 2.2.0+（v1.36.0 起移除 containerd v1.y 支持）"
+	default: // 37 及以后
+		return "2.3.0", "官方矩阵：K8s 1.37+ → containerd 2.3.0+/2.4.0+"
+	}
+}
+
+// versionAtLeast 比较点分数字版本 a >= b（忽略 v 前缀，段数不同按 0 补齐）。
+// 非数字段（如 "2.0.0-rc.1" 的 rc）按 0 处理，只做粗粒度判断。
+func versionAtLeast(a, b string) bool {
+	parse := func(s string) []int {
+		s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+		parts := strings.SplitN(s, ".", 4)
+		nums := make([]int, len(parts))
+		for i, p := range parts {
+			n := 0
+			fmt.Sscanf(p, "%d", &n)
+			nums[i] = n
+		}
+		return nums
+	}
+	pa, pb := parse(a), parse(b)
+	n := len(pa)
+	if len(pb) > n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		av, bv := 0, 0
+		if i < len(pa) {
+			av = pa[i]
+		}
+		if i < len(pb) {
+			bv = pb[i]
+		}
+		if av != bv {
+			return av > bv
+		}
+	}
+	return true
+}
+
+// validateComponentVersions 校验组件版本与 K8s 版本的兼容性。
+// 校验项：containerd（官方矩阵 + CRI 硬边界）。runc/CNI/nerdctl 跟随
+// containerd 生态发布，无独立 K8s 矩阵，只做存在性校验（packageComponentVersion
+// 已完成格式校验）。返回兼容性说明供 plan 打印展示。
+func validateComponentVersions(v *Version, containerdVersion string) (string, error) {
+	minVersion, note := containerdMinorSupport(v.Minor)
+	if minVersion == "" {
+		return "", fmt.Errorf("%s", note)
+	}
+	major := 0
+	if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(containerdVersion, "v")), "2.") {
+		major = 2
+	}
+	// 硬边界：containerd 2.x（无 CRI v1alpha2）不能配 K8s ≤ 1.24
+	if major == 2 && v.Minor < 25 {
+		return "", fmt.Errorf("containerd %s 不兼容 K8s %s：containerd 2.0 起移除 CRI v1alpha2，而 K8s 1.24 及更早的 kubelet 依赖它；请降级 containerd 1.7 系列或升级 K8s", containerdVersion, v.Raw)
+	}
+	// 边界：containerd 1.x 不能配 K8s 1.36+（SIG Node 决议移除支持）
+	if major == 0 || major == 1 {
+		if v.Minor >= 36 {
+			return "", fmt.Errorf("containerd %s 不兼容 K8s %s：v1.36.0 起 kubelet 移除 containerd v1.y 支持（v1.35 为最后支持版本）；请使用 containerd 2.3.0+", containerdVersion, v.Raw)
+		}
+		if !versionAtLeast(containerdVersion, "1.6.15") {
+			return "", fmt.Errorf("containerd %s 过旧：K8s 1.25+ 要求 CRI v1，最低 containerd 1.6.15", containerdVersion)
+		}
+	}
+	if !versionAtLeast(containerdVersion, minVersion) {
+		return "", fmt.Errorf("containerd %s 低于 K8s %s 的官方推荐最低版本 %s（%s）；请设置 CONTAINERD_VERSION 环境变量或升级 K8s", containerdVersion, v.Raw, minVersion, note)
+	}
+	return fmt.Sprintf("containerd %s 满足 K8s %s 官方兼容要求（%s）", containerdVersion, v.Raw, note), nil
+}
+
+// state 携带用户在向导中选择的 kube-proxy 模式（KubeProxyMode，可为 nil 或空）：
+// 空 = 按版本自动推荐；非空 = 按用户选择生成（RPM 系统包、kube-proxy-config.yaml
+// 随之切换），保证离线包内容与用户在终端看到并确认的模式一致。
+func buildOfflinePackagePlan(v *Version, arch string, plugin *PluginResult, target PackageTarget, state *GenerationState) (*OfflinePackagePlan, error) {
 	if v == nil || plugin == nil || len(plugin.Files) == 0 {
 		return nil, fmt.Errorf("缺少 Kubernetes 版本或网络插件清单，无法生成安装包计划")
 	}
@@ -1120,11 +1311,17 @@ func buildOfflinePackagePlan(v *Version, arch string, plugin *PluginResult, targ
 	if target.Family != "rpm" && target.Family != "deb" {
 		return nil, fmt.Errorf("未知安装包类型：%s", target.Family)
 	}
-	proxyMode, proxyReason, proxyPackage, err := resolveKubeProxyPolicy(v)
+	proxyMode, proxyReason, proxyPackage, err := resolveKubeProxyPolicyState(state, v)
 	if err != nil {
 		return nil, err
 	}
 	containerdVersion, err := packageComponentVersion("CONTAINERD_VERSION", "2.4.1", false)
+	if err != nil {
+		return nil, err
+	}
+	// 组件版本与 K8s 版本兼容性硬校验（containerd 官方矩阵 + CRI 边界）：
+	// 不匹配直接报错，不让离线包带病生成——交付后无在线修复机会
+	compatNote, err := validateComponentVersions(v, containerdVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -1147,7 +1344,8 @@ func buildOfflinePackagePlan(v *Version, arch string, plugin *PluginResult, targ
 		KubeadmConfigAPIVersion: kubeadmConfigAPIVersion(v),
 		ContainerdVersion:       containerdVersion, RuncVersion: runcVersion,
 		CNIVersion: cniVersion, NerdctlVersion: nerdctlVersion,
-		Plugin: plugin.Name, PluginVersion: plugin.Version,
+		ComponentCompatNote: compatNote,
+		Plugin:              plugin.Name, PluginVersion: plugin.Version,
 	}
 	plan.Resources = []PackageResource{
 		{Path: fmt.Sprintf("containerd-%s-linux-%s.tar.gz", containerdVersion, arch), URL: fmt.Sprintf("https://github.com/containerd/containerd/releases/download/v%s/containerd-%s-linux-%s.tar.gz", containerdVersion, containerdVersion, arch), Description: "containerd 容器运行时"},
@@ -1190,6 +1388,9 @@ func printOfflinePackagePlan(plan *OfflinePackagePlan) {
 	}
 	fmt.Printf("  组件版本：containerd=%s，runc=%s，CNI=%s，nerdctl=%s\n",
 		plan.ContainerdVersion, plan.RuncVersion, plan.CNIVersion, plan.NerdctlVersion)
+	if plan.ComponentCompatNote != "" {
+		fmt.Printf("  兼容性校验：%s\n", cOut(cGreen, plan.ComponentCompatNote))
+	}
 	for _, resource := range plan.Resources {
 		fmt.Printf("    %s：%s\n", cOut(cBlue, resource.Path), cOut(cGray, resource.Description))
 	}
@@ -1723,12 +1924,20 @@ func reportExistingOutputs(version, target, arch string) []string {
 
 // offerOfflinePackageDownload 展示安装包计划并下载；完成后自动接力镜像收集，
 // 一次运行完成全部离线资源收集。
-func offerOfflinePackageDownload(r *bufio.Reader, v *Version, arch string, plugin *PluginResult, preferred string) error {
+// runState 是本次向导的运行时状态（含用户刚选的 kube-proxy 模式），优先于磁盘：
+// 向导流程里内存 state 要等清单生成成功才落盘，此函数若重新 load 磁盘，
+// 在「Markdown 写入失败 / 版本或模式刚换」时会拿到旧值，用户本次的选择丢失。
+// runState 为 nil（主菜单 3 补下载路径）时回退读磁盘。
+func offerOfflinePackageDownload(r *bufio.Reader, v *Version, arch string, plugin *PluginResult, preferred string, runState *GenerationState) error {
 	target, err := choosePackageTarget(r, preferred)
 	if err != nil {
 		return err
 	}
-	plan, err := buildOfflinePackagePlan(v, arch, plugin, target)
+	planState := runState
+	if planState == nil {
+		planState, _ = loadGenerationState()
+	}
+	plan, err := buildOfflinePackagePlan(v, arch, plugin, target, planState)
 	if err != nil {
 		return err
 	}
@@ -1820,8 +2029,16 @@ func runOfflinePackageCollection(r *bufio.Reader) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, ">>> 沿用上次配置：K8s %s，架构 %s，插件 %s %s\n", v.Raw, state.Arch, plugin.Name, plugin.Version)
-	return offerOfflinePackageDownload(r, v, state.Arch, plugin, state.PackageTarget)
+	// 沿用提示同样展示 kube-proxy 模式：有显式选择用选择值，否则按版本自动推荐
+	proxyHint := state.KubeProxyMode
+	if proxyHint == "" {
+		proxyHint, _, _ = kubeProxyPolicy(v)
+		if proxyHint != "" {
+			proxyHint += "（自动推荐）"
+		}
+	}
+	fmt.Fprintf(os.Stderr, ">>> 沿用上次配置：K8s %s，架构 %s，插件 %s %s，kube-proxy %s\n", v.Raw, state.Arch, plugin.Name, plugin.Version, proxyHint)
+	return offerOfflinePackageDownload(r, v, state.Arch, plugin, state.PackageTarget, state)
 }
 
 // ==================== 输出 ====================
@@ -1861,7 +2078,8 @@ func classifyImages(k8s []ImageEntry, plugin *PluginResult) (mOnly, nOnly, both 
 	return
 }
 
-func printResult(v *Version, arch string, k8s []ImageEntry, plugin *PluginResult) {
+// state 携带用户选择的 kube-proxy 模式（可为 nil：只看版本自动推荐）。
+func printResult(v *Version, arch string, k8s []ImageEntry, plugin *PluginResult, state *GenerationState) {
 	eol := v.Minor <= eolMaxMinor
 	line := "============================================================"
 	mOnly, nOnly, both := classifyImages(k8s, plugin)
@@ -1881,8 +2099,8 @@ func printResult(v *Version, arch string, k8s []ImageEntry, plugin *PluginResult
 		noteColor = cGreen
 	}
 	fmt.Printf("\n 兼容性：%s\n", cOut(noteColor, plugin.Note))
-	if mode, reason, _, err := resolveKubeProxyPolicy(v); err == nil {
-		fmt.Printf(" kube-proxy 自动模式：%s\n", cOut(cGreen, mode))
+	if mode, reason, _, err := resolveKubeProxyPolicyState(state, v); err == nil {
+		fmt.Printf(" kube-proxy 生效模式：%s\n", cOut(cGreen, mode))
 		fmt.Printf(" 选择依据：%s\n", cOut(cGray, reason))
 	}
 
@@ -2144,7 +2362,7 @@ func enabledAccelerationProviders(modules map[string]yaml.Node) ([]string, error
 		}
 	}
 	var providers []string
-	for _, name := range []string{"daocloud", "ucloud"} {
+	for _, name := range []string{"daocloud", "ghproxy", "ucloud"} {
 		if enabled[name] {
 			providers = append(providers, name)
 			delete(enabled, name)
@@ -2161,7 +2379,7 @@ func enabledAccelerationProviders(modules map[string]yaml.Node) ([]string, error
 	return providers, nil
 }
 
-func chooseAccelerationProvider(r *bufio.Reader, preferred string) (string, error) {
+func chooseAccelerationProvider(r *bufio.Reader, preferred, arch string) (string, error) {
 	modules, err := readAccelerationModules()
 	if err != nil {
 		return "", err
@@ -2169,6 +2387,17 @@ func chooseAccelerationProvider(r *bufio.Reader, preferred string) (string, erro
 	providers, err := enabledAccelerationProviders(modules)
 	if err != nil || len(providers) == 0 {
 		return "", err
+	}
+	// UCloud 仅支持 AMD64：ARM64 目标下直接从菜单隐藏（配置仍保留，AMD64 时可见），
+	// 免得用户选了一个必然在后续校验报错的加速源。
+	if arch == "arm64" {
+		visible := providers[:0]
+		for _, name := range providers {
+			if name != "ucloud" {
+				visible = append(visible, name)
+			}
+		}
+		providers = visible
 	}
 	defaultProvider := providers[0]
 	for _, name := range providers {
@@ -2179,8 +2408,11 @@ func chooseAccelerationProvider(r *bufio.Reader, preferred string) (string, erro
 	fmt.Println(cOut(cBold, "请选择镜像加速源："))
 	for i, name := range providers {
 		desc := "免费，支持 AMD64/ARM64"
+		if name == "ghproxy" {
+			desc = "免费公益（gh-proxy.org 前缀代理），支持 AMD64/ARM64"
+		}
 		if name == "ucloud" {
-			desc = "需要 AK/SK，当前仅支持 AMD64"
+			desc = "需要 AK/SK，当前仅支持 AMD64（ARM64 目标下已隐藏）"
 		}
 		marker := ""
 		if name == defaultProvider {
@@ -2238,6 +2470,17 @@ func loadAccelerationConfig(provider string) (string, *UCloudConfig, error) {
 			return "", nil, fmt.Errorf("DaoCloud acceleration_domain 固定为 m.daocloud.io，收到：%s", cfg.AccelerationDomain)
 		}
 		return provider, nil, nil
+	case "ghproxy":
+		var cfg struct {
+			AccelerationDomain string `yaml:"acceleration_domain"`
+		}
+		if err := node.Decode(&cfg); err != nil {
+			return "", nil, fmt.Errorf("解析 gh-proxy 配置失败：%v", err)
+		}
+		if cfg.AccelerationDomain != "gh-proxy.org" {
+			return "", nil, fmt.Errorf("ghproxy acceleration_domain 固定为 gh-proxy.org，收到：%s", cfg.AccelerationDomain)
+		}
+		return provider, nil, nil
 	case "ucloud":
 		var cfg UCloudConfig
 		if err := node.Decode(&cfg); err != nil {
@@ -2268,7 +2511,7 @@ func buildAcceleratedImages(provider string, cfg *UCloudConfig, k8s []ImageEntry
 	if provider == "" {
 		return nil, nil
 	}
-	if provider != "daocloud" && (provider != "ucloud" || cfg == nil) {
+	if provider != "daocloud" && provider != "ghproxy" && (provider != "ucloud" || cfg == nil) {
 		return nil, fmt.Errorf("不支持的镜像加速平台：%s", provider)
 	}
 	var result []AcceleratedImage
@@ -2287,7 +2530,12 @@ func buildAcceleratedImages(provider string, cfg *UCloudConfig, k8s []ImageEntry
 			if imageName == "" {
 				return fmt.Errorf("无法从原始镜像提取目标镜像名：%s", e.Image)
 			}
+			// DaoCloud / gh-proxy 都是前缀代理模式：直接在原始镜像前拼接加速域名。
+			// gh-proxy 官方格式为 gh-proxy.org/docker/<镜像>（见 https://gh-proxy.com/docs/docker-mirror）
 			accelerated := "m.daocloud.io/" + e.Image
+			if provider == "ghproxy" {
+				accelerated = "gh-proxy.org/docker/" + e.Image
+			}
 			if provider == "ucloud" {
 				accelerated = cfg.AccelerationDomain + "/" + cfg.TargetRepository + "/" + imageName
 			}
@@ -2323,6 +2571,42 @@ func writeAcceleratedImages(images []AcceleratedImage) (string, error) {
 		return path, err
 	}
 	return path, nil
+}
+
+// remapAcceleratedImages 把 TSV 中的旧平台加速地址重写为本次 provider 的格式。
+// 场景：清单用 daocloud 生成后，"检测镜像"时换选 ghproxy/ucloud——TSV 里还是
+// 旧前缀，直接检测会全部"未就绪"。按 original 重新映射即可（同一镜像不同平台
+// 前缀不同，digest 不变）。changed 表示是否有实际改动。
+func remapAcceleratedImages(provider string, cfg *UCloudConfig, images []AcceleratedImage) ([]AcceleratedImage, bool, error) {
+	if provider == "" || len(images) == 0 {
+		return images, false, nil
+	}
+	changed := false
+	for i, img := range images {
+		var accelerated string
+		switch provider {
+		case "daocloud":
+			accelerated = "m.daocloud.io/" + img.Original
+		case "ghproxy":
+			accelerated = "gh-proxy.org/docker/" + img.Original
+		case "ucloud":
+			if cfg == nil {
+				return nil, false, fmt.Errorf("UCloud 配置缺失，无法重新映射")
+			}
+			imageName := img.Original
+			if idx := strings.LastIndex(imageName, "/"); idx >= 0 {
+				imageName = imageName[idx+1:]
+			}
+			accelerated = cfg.AccelerationDomain + "/" + cfg.TargetRepository + "/" + imageName
+		default:
+			return nil, false, fmt.Errorf("不支持的镜像加速平台：%s", provider)
+		}
+		if img.Accelerated != accelerated {
+			images[i].Accelerated = accelerated
+			changed = true
+		}
+	}
+	return images, changed, nil
 }
 
 func readAcceleratedImages(path string) ([]AcceleratedImage, error) {
@@ -2830,6 +3114,9 @@ func appendFlatFile(tw *tar.Writer, path string) error {
 // syncPlaybookVersions 把 playbook/group_vars/all.yml 的版本变量同步为本次
 // 离线包实际值（plan 优先，缺失时从生成状态读取），确保 bundle 内 playbook
 // 与资源版本一致，上传后无需手工核对版本号。
+// kube_proxy_mode / kubeadm_config_api_version 一并从 Jinja 表达式预填为字面量：
+// 前者取用户在向导中的选择（空=按版本自动推荐），部署端 deploy.sh 会与
+// offline-packages.yaml 严格核对，用户改了向导选择后 bundle 内 playbook 同步变化。
 func syncPlaybookVersions() error {
 	data, err := os.ReadFile("playbook/group_vars/all.yml")
 	if err != nil {
@@ -2847,6 +3134,15 @@ func syncPlaybookVersions() error {
 		"cni_plugins_version": planComponentVersion("cni_plugins_version"),
 		"nerdctl_version":     planComponentVersion("nerdctl_version"),
 		"pause_version":       pauseImageVersion(),
+	}
+	// kube-proxy 模式：用户向导选择 > KUBE_PROXY_MODE 环境变量 > 按版本自动推荐。
+	// 用 state（含向导选择）构造完整决策链，与 buildOfflinePackagePlan 同源。
+	// kubeadm 配置 API 版本只跟 k8s 小版本走（v1.31+ v1beta4），与 kube-proxy 选择无关。
+	if v, vErr := versionFromRaw(state.KubernetesVersion); vErr == nil {
+		if mode, _, _, mErr := resolveKubeProxyPolicyState(state, v); mErr == nil && mode != "" {
+			replacements["kube_proxy_mode"] = mode
+		}
+		replacements["kubeadm_config_api_version"] = kubeadmConfigAPIVersion(v)
 	}
 	content := string(data)
 	for key, value := range replacements {
@@ -3301,8 +3597,8 @@ func printAcceleratedImages(provider string, images []AcceleratedImage) {
 		fmt.Printf("    原始：%s\n", cOut(cBlue, img.Original))
 		fmt.Printf("    加速：%s\n", cOut(cGreen, img.Accelerated))
 	}
-	if provider == "daocloud" {
-		fmt.Printf("  %s\n", cOut(cYel, "DaoCloud 无需手动创建加速任务，直接选择“2. 检测镜像”验证镜像及目标架构"))
+	if provider == "daocloud" || provider == "ghproxy" {
+		fmt.Printf("  %s\n", cOut(cYel, "无需手动创建加速任务，直接选择“2. 检测镜像”验证镜像及目标架构"))
 	} else {
 		fmt.Printf("  %s\n", cOut(cYel, "请先在对应平台控制台手动创建任务，再运行 go run k8s-offline-install.go 并选择“2. 检测镜像”检查就绪状态"))
 	}
@@ -3557,14 +3853,15 @@ func checkAccelerationReadiness(provider string, cfg *UCloudConfig, images []Acc
 	if provider == "" || len(images) == 0 {
 		return fmt.Errorf("未启用镜像加速平台，无法执行就绪检查")
 	}
-	if provider != "daocloud" && (provider != "ucloud" || cfg == nil) {
+	if provider != "daocloud" && provider != "ghproxy" && (provider != "ucloud" || cfg == nil) {
 		return fmt.Errorf("平台 %s 尚未实现就绪检查", provider)
 	}
 	failed := 0
 	for _, img := range images {
 		var digest string
 		var err error
-		if provider == "daocloud" {
+		if provider == "daocloud" || provider == "ghproxy" {
+			// 前缀代理类加速（daocloud/gh-proxy）：Registry API 直接可用，同一套检测逻辑
 			digest, err = checkRegistryImageArchitecture(img.Accelerated, arch)
 		} else {
 			digest, err = ucloudGetImageTag(cfg, img.Accelerated)
@@ -3591,8 +3888,9 @@ func mdFilePath() string {
 // writeMarkdown 把本次清单写成 Markdown 文件（每次覆盖同一文件）。
 // 内容为标准 Markdown（表格 + 代码块），与终端输出信息一致但格式独立，
 // 复制区用 ``` 代码块包裹，在 md 阅读器里也能一键复制
-func writeMarkdown(v *Version, arch string, k8s []ImageEntry, plugin *PluginResult, provider string, acceleratedImages []AcceleratedImage) (string, error) {
-	proxyMode, proxyReason, _, err := resolveKubeProxyPolicy(v)
+// state 携带用户选择的 kube-proxy 模式（可为 nil：只看版本自动推荐）。
+func writeMarkdown(v *Version, arch string, k8s []ImageEntry, plugin *PluginResult, provider string, acceleratedImages []AcceleratedImage, state *GenerationState) (string, error) {
+	proxyMode, proxyReason, _, err := resolveKubeProxyPolicyState(state, v)
 	if err != nil {
 		return "", err
 	}
@@ -3603,7 +3901,7 @@ func writeMarkdown(v *Version, arch string, k8s []ImageEntry, plugin *PluginResu
 	w("# k8s %s 离线安装镜像清单\n\n", v.Raw)
 	w("- **架构**：linux/%s\n", arch)
 	w("- **网络插件**：%s %s\n", plugin.Name, plugin.Version)
-	w("- **kube-proxy 自动模式**：%s\n", proxyMode)
+	w("- **kube-proxy 生效模式**：%s\n", proxyMode)
 	w("- **模式选择依据**：%s\n", proxyReason)
 	w("- **kubeadm 配置 API**：%s\n", kubeadmConfigAPIVersion(v))
 	w("- **生成时间**：%s\n", time.Now().Format("2006-01-02 15:04"))
@@ -3701,8 +3999,8 @@ func writeMarkdown(v *Version, arch string, k8s []ImageEntry, plugin *PluginResu
 
 	if len(acceleratedImages) > 0 {
 		w("## 手动镜像加速任务\n\n")
-		if provider == "daocloud" {
-			w("启用平台：`%s`。DaoCloud 无需手动创建加速任务；运行 `go run k8s-offline-install.go` 并选择 **2. 检测镜像**（读取 `output/manifests/accelerated-images.tsv`），程序会逐个验证 manifest 和目标架构；检测通过后按提示使用本机 Docker 下载并打包。\n\n", provider)
+		if provider == "daocloud" || provider == "ghproxy" {
+			w("启用平台：`%s`。前缀代理类加速，无需手动创建加速任务；运行 `go run k8s-offline-install.go` 并选择 **2. 检测镜像**（读取 `output/manifests/accelerated-images.tsv`），程序会逐个验证 manifest 和目标架构；检测通过后按提示使用本机 Docker 下载并打包。\n\n", provider)
 		} else {
 			w("启用平台：`%s`。请在对应平台控制台按下面的对应关系手动创建任务，再运行 `go run k8s-offline-install.go` 并选择 **2. 检测镜像**（读取 `output/manifests/accelerated-images.tsv`）；检测通过后按提示使用本机 Docker 下载并打包。\n\n", provider)
 		}
@@ -3758,6 +4056,17 @@ func runImageCollection(r *bufio.Reader, provider, arch, version, target string)
 	if err != nil {
 		return err
 	}
+	// TSV 是清单生成时的产物：换加速源后（如 daocloud→ghproxy）里面的前缀还是旧平台的，
+	// 按本次选择的 provider 重新映射并回写 TSV，避免拿旧地址做就绪检测/下载
+	if remapped, changed, rerr := remapAcceleratedImages(provider, cfg, images); rerr != nil {
+		return rerr
+	} else if changed {
+		images = remapped
+		if _, werr := writeAcceleratedImages(images); werr != nil {
+			return werr
+		}
+		fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, ">>> 检测到加速源已切换，已按新平台重新映射并更新 TSV"))
+	}
 	fmt.Fprintf(os.Stderr, ">>> 从 %s 读取到 %d 个待检查镜像，目标架构：%s\n", acceleratedImagesFile, len(images), arch)
 	if err := checkAccelerationReadiness(provider, cfg, images, arch); err != nil {
 		return err
@@ -3791,23 +4100,6 @@ func runImageCollection(r *bufio.Reader, provider, arch, version, target string)
 	fmt.Fprintf(os.Stderr, ">>> SHA256 校验文件：%s.sha256\n", archivePath)
 	reportBundle(version, target, arch)
 	return nil
-}
-
-func runAccelerationCheck(r *bufio.Reader, provider string) error {
-	arch, err := architectureForDownload(r)
-	if err != nil {
-		return err
-	}
-	state, stateErr := loadGenerationState()
-	if stateErr != nil {
-		return stateErr
-	}
-	version, target := "", ""
-	if state != nil {
-		version = state.KubernetesVersion
-		target = state.PackageTarget
-	}
-	return runImageCollection(r, provider, arch, version, target)
 }
 
 func chooseExistingStateAction(r *bufio.Reader) (int, error) {
@@ -3862,15 +4154,21 @@ func runCheckFlow(r *bufio.Reader) error {
 	if err != nil {
 		return err
 	}
+	// 先确定架构再选加速源：UCloud 仅支持 AMD64，ARM64 下必须从菜单隐藏，
+	// 因此选源前就要知道本次下载的目标架构。
+	arch, err := architectureForDownload(r)
+	if err != nil {
+		return err
+	}
 	preferred := ""
 	if lastState != nil {
 		preferred = lastState.AccelerationProvider
 	}
-	provider, err := chooseAccelerationProvider(r, preferred)
+	provider, err := chooseAccelerationProvider(r, preferred, arch)
 	if err != nil {
 		return err
 	}
-	return runAccelerationCheck(r, provider)
+	return runImageCollection(r, provider, arch, lastState.KubernetesVersion, lastState.PackageTarget)
 }
 
 func runNewResourceFlow(r *bufio.Reader) error {
@@ -3896,15 +4194,31 @@ func runNewResourceFlow(r *bufio.Reader) error {
 	var v *Version
 	var plugin Plugin
 	var provider string
+	kubeProxyMode := "" // 用户对 kube-proxy 模式的显式选择；空 = 未选，走自动推荐
 	if reuseLast {
 		arch, v, plugin, provider, err = configurationFromState(lastState)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, ">>> 沿用上次配置：linux/%s，K8s %s，插件 %s，加速源 %s\n", arch, v.Raw, plugin.Name(), provider)
+		// 沿用配置同样受 UCloud 仅 AMD64 约束：上次选了 ucloud、本次架构是 ARM64
+		// 时不能原样复用（否则在后续架构校验报错），自动回退 DaoCloud 并提示。
+		if provider == "ucloud" && arch == "arm64" {
+			provider = "daocloud"
+			fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, ">>> 上次加速源为 UCloud（仅支持 AMD64），本次架构 ARM64，已自动改用 DaoCloud"))
+		}
+		// 沿用上次选过的 kube-proxy 模式（没选过则留空走自动推荐）
+		if lastState.KubeProxyMode == "iptables" || lastState.KubeProxyMode == "nftables" {
+			kubeProxyMode = lastState.KubeProxyMode
+		}
+		proxyHint := kubeProxyMode
+		if proxyHint == "" {
+			proxyHint, _, _ = kubeProxyPolicy(v)
+			proxyHint = proxyHint + "（自动推荐）"
+		}
+		fmt.Fprintf(os.Stderr, ">>> 沿用上次配置：linux/%s，K8s %s，插件 %s，加速源 %s，kube-proxy %s\n", arch, v.Raw, plugin.Name(), provider, proxyHint)
 	} else {
-		step := 0 // 0=架构，1=版本，2=插件，3=加速源
-		for step < 4 {
+		step := 0 // 0=架构，1=版本，2=kube-proxy 模式，3=插件，4=加速源
+		for step < 5 {
 			switch step {
 			case 0:
 				arch, err = chooseArch(r)
@@ -3926,6 +4240,21 @@ func runNewResourceFlow(r *bufio.Reader) error {
 				}
 				fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, fmt.Sprintf(">>> 已确认版本：%s", v.Raw)))
 			case 2:
+				kubeProxyMode, err = chooseKubeProxyMode(r, v)
+				if err == errNavigateBack {
+					step--
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				advMode, _, _ := kubeProxyPolicy(v)
+				if kubeProxyMode != advMode {
+					fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, fmt.Sprintf(">>> 已选择 kube-proxy 模式：%s（自动推荐为 %s，按用户选择执行）", kubeProxyMode, advMode)))
+				} else {
+					fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, fmt.Sprintf(">>> 已选择 kube-proxy 模式：%s", kubeProxyMode)))
+				}
+			case 3:
 				plugin, err = choosePlugin(r)
 				if err == errNavigateBack {
 					step--
@@ -3935,12 +4264,12 @@ func runNewResourceFlow(r *bufio.Reader) error {
 					return err
 				}
 				fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, fmt.Sprintf(">>> 已选择插件：%s", plugin.Name())))
-			case 3:
+			case 4:
 				preferredProvider := ""
 				if lastState != nil {
 					preferredProvider = lastState.AccelerationProvider
 				}
-				provider, err = chooseAccelerationProvider(r, preferredProvider)
+				provider, err = chooseAccelerationProvider(r, preferredProvider, arch)
 				if err == errNavigateBack {
 					step--
 					continue
@@ -3953,7 +4282,16 @@ func runNewResourceFlow(r *bufio.Reader) error {
 		}
 	}
 
-	if _, _, _, err := resolveKubeProxyPolicy(v); err != nil {
+	// 把用户选择（或清空后的自动推荐）落进本次 state，供安装包计划、
+	// playbook 预填和下次"沿用配置"读取
+	state := &GenerationState{
+		Arch: arch, KubernetesVersion: v.Raw, KubeProxyMode: kubeProxyMode,
+	}
+	if lastState != nil {
+		state.PackageTarget = lastState.PackageTarget
+	}
+
+	if _, _, _, err := resolveKubeProxyPolicyState(state, v); err != nil {
 		return err
 	}
 	provider, ucloudCfg, err := loadAccelerationConfig(provider)
@@ -3963,13 +4301,15 @@ func runNewResourceFlow(r *bufio.Reader) error {
 	if err := validateAccelerationArchitecture(provider, arch); err != nil {
 		return err
 	}
-	if sameGeneration(lastState, arch, v.Raw, plugin.Name(), provider) && generationOutputsExist(provider) {
+	if sameGeneration(lastState, arch, v.Raw, plugin.Name(), provider) &&
+		(state == nil || lastState == nil || state.KubeProxyMode == lastState.KubeProxyMode) &&
+		generationOutputsExist(provider) {
 		fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, ">>> 本次输入与上次一致，现有清单和映射均存在，跳过重新生成"))
 		res, err := pluginResultFromState(lastState)
 		if err != nil {
 			return err
 		}
-		return offerOfflinePackageDownload(r, v, arch, res, lastState.PackageTarget)
+		return offerOfflinePackageDownload(r, v, arch, res, lastState.PackageTarget, state)
 	}
 	if lastState != nil {
 		fmt.Fprintf(os.Stderr, ">>> 本次输入或所需产物与上次不同，沿用本次输入重新生成\n")
@@ -3993,13 +4333,13 @@ func runNewResourceFlow(r *bufio.Reader) error {
 		}
 	}
 
-	printResult(v, arch, k8s, res)
+	printResult(v, arch, k8s, res, state)
 	printAcceleratedImages(provider, acceleratedImages)
 	if len(acceleratedImages) > 0 {
 		fmt.Fprintf(os.Stderr, "%s\n", cErr(cGreen, ">>> 已保存手动镜像加速映射："+acceleratedImagesFile))
 	}
 
-	if path, err := writeMarkdown(v, arch, k8s, res, provider, acceleratedImages); err != nil {
+	if path, err := writeMarkdown(v, arch, k8s, res, provider, acceleratedImages, state); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf(">>> Markdown 写入失败（%v）", err)))
 	} else {
 		if rel, relErr := filepath.Rel(cwd(), path); relErr == nil && !strings.HasPrefix(rel, "../") {
@@ -4009,7 +4349,8 @@ func runNewResourceFlow(r *bufio.Reader) error {
 		state := &GenerationState{
 			Arch: arch, KubernetesVersion: v.Raw, Plugin: res.Name, PluginVersion: res.Version,
 			PluginManifest: res.ManifestURL, AccelerationProvider: provider,
-			GeneratedAt: time.Now().Format(time.RFC3339),
+			KubeProxyMode: kubeProxyMode,
+			GeneratedAt:   time.Now().Format(time.RFC3339),
 		}
 		if lastState != nil {
 			state.PackageTarget = lastState.PackageTarget
@@ -4018,7 +4359,9 @@ func runNewResourceFlow(r *bufio.Reader) error {
 			fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf(">>> 保存生成状态失败：%v", err)))
 		}
 	}
-	return offerOfflinePackageDownload(r, v, arch, res, lastStatePackageTarget(lastState))
+	// 传内存 state（而非重新读盘）：writeMarkdown 失败时磁盘还是旧 state，
+	// 本次向导刚选的 kube-proxy 模式只有内存里有
+	return offerOfflinePackageDownload(r, v, arch, res, lastStatePackageTarget(lastState), state)
 }
 
 func main() {

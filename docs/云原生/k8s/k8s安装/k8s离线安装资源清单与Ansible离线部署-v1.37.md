@@ -382,7 +382,7 @@ cd k8s-offline-install
 go run k8s-offline-install.go
 ```
 
-1. 选择 **1. 新获取资源**，输入架构、Kubernetes 版本、Flannel/Calico 和加速源；生成清单后选择客户节点操作系统，再确认控制机沿用节点环境或单独选择控制机系统/架构，核对计划后自动下载安装包。
+1. 选择 **1. 新获取资源**，输入架构、Kubernetes 版本、Flannel/Calico 和加速源（DaoCloud / gh-proxy / UCloud，前两者免费无需凭据；gh-proxy 为 `gh-proxy.org/docker/<原始镜像>` 前缀代理，与 DaoCloud 同构。UCloud 为最终备选：需要 AK/SK 和仓库配置且仅支持 AMD64，**选了 ARM64 后加速源菜单不显示 UCloud**）；生成清单后选择客户节点操作系统，再确认控制机沿用节点环境或单独选择控制机系统/架构，核对计划后自动下载安装包。
 2. 再执行一次并选择 **2. 检测镜像**，检测通过后输入 `y`，自动使用 Docker 下载镜像并分包。
 3. 安装包下载失败或第一次跳过下载时，可选择 **3. 下载离线安装包**，直接复用上次版本、架构和插件，并重新确认节点/控制机目标环境。
 
@@ -406,16 +406,22 @@ output/archives/k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>/
 
 安装包中直接包含 containerd/runc/CNI/nerdctl、插件 YAML、节点 `rpms/` 或 `debs/`；节点系统包包含 kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、代理模式对应的用户态工具和解析出的依赖。控制机 Ansible 包独立放在 `ansible-rpms/` 或 `ansible-debs/`，优先收集 `ansible-core`，仓库无候选时回退 `ansible`，同时包含 Python 和依赖；实际选择见 `ansible-package.txt`，节点/控制机环境和代理模式见 `offline-packages.yaml`。解压方法见第 7 节，组件版本必须与 `group_vars/all.yml` 对齐。
 
-kube-proxy 自动规则：
+组件版本无需用户选择，Go 工具按 K8s 版本自动校验兼容性（不匹配直接报错）：containerd 按 [官方支持矩阵](https://github.com/containerd/containerd/blob/main/RELEASES.md) 核对最低版本（K8s 1.32→2.0.1+、1.33→2.0.4+、1.34→2.0.6+、1.35→2.1.5+、1.36→2.2.0+、1.37+→2.3.0+/2.4.0+；1.25–1.31 按 CRI v1 硬边界 1.6.15+）；另有两条硬边界——containerd 2.x 不配 K8s ≤ 1.24（CRI v1alpha2 被移除）、containerd 1.x 不配 K8s ≥ 1.36（kubelet 移除 v1.y 支持）。校验结论写入 `offline-packages.yaml` 的 `component_compat_note` 并在终端展示。runc/CNI/nerdctl 跟随 containerd 生态、无独立 K8s 矩阵，仅做格式校验。
 
-| Kubernetes | 自动模式 / 收集包 | 原因 |
+kube-proxy 模式（向导选择 + 自动推荐）：
+
+Go 工具向导在选定版本后会先提示该版本的自动推荐模式（v1.33+ 为 nftables）及依据，回车采纳，也可改选 iptables（官方同样支持，例如 v1.38.0 最新版仍想用 iptables 的场景）。选择会同步决定 RPM/DEB 里的用户态工具包、`kube-proxy-config.yaml` 和 bundle 内 playbook 的 `kube_proxy_mode`。不选择时按下表自动推荐：
+
+| Kubernetes | 自动推荐 / 收集包 | 原因 |
 |---|---|---|
 | v1.25~v1.28 | `iptables` / `iptables` | 无 nftables 后端，使用稳定模式 |
 | v1.29~v1.30 | `iptables` / `iptables` | nftables 仍为 Alpha，不自动用于生产 |
 | v1.31~v1.32 | `nftables` / `nftables` | Beta、特性门控默认开启，官方文章称其为更佳模式 |
 | v1.33+ | `nftables` / `nftables` | v1.33 GA，功能完整且适用于生产环境 |
 
-配套 playbook 已改为生成包含 `InitConfiguration`、`ClusterConfiguration` 和 `KubeProxyConfiguration` 的 `kubeadm-init.yaml`，用 `kubeadm init --config` 真正应用该模式。离线包还包含 `kube-proxy-config.yaml` 供核对。手动覆盖只支持 `KUBE_PROXY_MODE=iptables` 或 `nftables`，同时必须把 Ansible 的 `kube_proxy_mode` 改为相同值。
+自动推荐为 iptables 的老版本（v1.30 及以前）不提供 nftables 选项；选择会记入 `k8s-offline-install-state.yaml`，沿用配置和主菜单 3 补下载时自动带上。非交互场景用 `KUBE_PROXY_MODE=iptables|nftables` 覆盖（优先级高于向导选择）。
+
+配套 playbook 已改为生成包含 `InitConfiguration`、`ClusterConfiguration` 和 `KubeProxyConfiguration` 的 `kubeadm-init.yaml`，用 `kubeadm init --config` 真正应用该模式。离线包还包含 `kube-proxy-config.yaml` 供核对。bundle 内 playbook 的 `kube_proxy_mode` 已预填为收集时确定的字面量值，`k8s-offline-deploy.sh` 与 `offline-packages.yaml` 核对。
 
 :::caution nftables 主机前提
 所有节点必须满足 **Linux 内核 >= 5.13、nft >= 1.0.1**。playbook 会在 init 前检查。Rocky/RHEL 8、麒麟 V10 等常见旧内核系统如果无法满足，应显式把 Go 工具和 Ansible 同时改成 `iptables`，不要在不满足前提时强行使用 nftables。
@@ -568,7 +574,8 @@ offline_mode: true           # true = 离线安装：跳过全部公网下载/�
 pause_version: "3.10.2"      # 由 "3.10" 改为 kubeadm 实际版本：containerd 沙箱镜像与
                              # kubeadm 预拉清单的 pause 统一 tag，离线只需准备一个 pause 镜像
 
-# 与 Go 收集工具一致的自动代理模式规则：v1.31+ nftables，旧版 iptables
+# kube-proxy 模式：bundle 部署时已预填为收集时确定的字面量值（向导选择或 v1.31+ 自动推荐 nftables），
+# deploy.sh 会与 offline-packages.yaml 核对；此处 Jinja 写法仅作未预填时的兜底
 kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
 kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
 ```

@@ -47,8 +47,8 @@ pod_cidr: 10.244.0.0/16      # Pod 网段（calico 官方默认 192.168.0.0/16�
 service_cidr: 10.96.0.0/12   # Service 网段（官方默认）
 
 # ---------- kube-proxy（与离线包收集策略一致，勿随意改）----------
-kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
-kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
+kube_proxy_mode: nftables 
+kubeadm_config_api_version: v1beta4 
 
 # ---------- 镜像仓库（离线模式仅用于 crictl 校验显示，实际镜像来自本地导入）----------
 image_registry: registry.k8s.io

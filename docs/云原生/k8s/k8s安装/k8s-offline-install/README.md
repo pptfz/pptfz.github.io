@@ -2,12 +2,12 @@
 
 一个 Go 入口收集现有 Ansible playbook 所需的两类资源：
 
-1. **安装包**：节点所需的 containerd、runc、CNI、nerdctl、containerd.service、Flannel/Calico 清单、kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、按版本自动选择的 kube-proxy 用户态工具及 RPM/DEB 依赖；另含 `ansible-pip-pkgs/`（Ansible wheel 离线包，仅控制机使用，通过 Python 虚拟环境安装，不污染系统环境）。
+1. **安装包**：节点所需的 containerd、runc、CNI、nerdctl、containerd.service、Flannel/Calico 清单、kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、kube-proxy 用户态工具（向导可选 nftables/iptables，默认按版本自动推荐）及 RPM/DEB 依赖；另含 `ansible-pip-pkgs/`（Ansible wheel 离线包，仅控制机使用，通过 Python 虚拟环境安装，不污染系统环境）。
 2. **容器镜像**：Kubernetes 控制平面、kube-proxy、pause 和所选网络插件镜像，按 master/node 分包。
 
 两类资源的 `.tar.gz` 和 SHA256 统一在 `output/archives/` 生成，上传到客户控制机后解压到同一个 `k8s-ansible/k8s-pkgs/`，再运行现有 Ansible 离线 playbook。
 
-> 默认镜像加速源为 **DaoCloud**（免费，支持 AMD64/ARM64），备选 UCloud（需要 AK/SK，当前实测仅支持 AMD64）。本工具只负责基础 Kubernetes 集群的资源收集和打包，不包含 Ingress、存储、监控、日志或中间件，也不直接执行 Kubernetes 安装。
+> 默认镜像加速源为 **DaoCloud**（免费，支持 AMD64/ARM64），备选 **gh-proxy**（免费公益前缀代理，同样支持 AMD64/ARM64）和 UCloud（需要 AK/SK，当前实测仅支持 AMD64）。本工具只负责基础 Kubernetes 集群的资源收集和打包，不包含 Ingress、存储、监控、日志或中间件，也不直接执行 Kubernetes 安装。
 
 ## 1. 文件说明
 
@@ -60,8 +60,9 @@ go run k8s-offline-install.go
 
 1. 目标架构：ARM64 或 AMD64。
 2. Kubernetes 版本：程序先从 `https://dl.k8s.io/release/stable.txt` 获取官方最新稳定版，**直接回车即选择该最新版**；也可输入完整版本 `v1.37.4`，或 minor 版本 `1.37` 解析该分支最新补丁。
-3. 网络插件：Flannel 或 Calico。
-4. 镜像加速源：DaoCloud 或 UCloud。
+3. kube-proxy 模式：先提示当前版本自动推荐的模式及依据（v1.33+ 推荐 nftables），回车采纳；也可改选 iptables（官方同样支持）。v1.30 及更早版本只有 iptables。
+4. 网络插件：Flannel 或 Calico。
+5. 镜像加速源：DaoCloud、gh-proxy 或 UCloud。**选择了 ARM64 架构后，UCloud 不会出现在加速源菜单中**（UCloud 仅支持 AMD64，需要 AK/SK 和仓库配置，定位为最终备选）。
 
 程序会从对应 Kubernetes 版本的 kubeadm 官方源码解析 etcd、CoreDNS、pause，从插件官方 YAML 实时提取镜像。生成清单后进入安装包向导：选择客户节点的操作系统，核对下载计划后确认执行，节点依赖与 Ansible wheel 在对应容器中分别收集。
 
@@ -78,8 +79,9 @@ go run k8s-offline-install.go
 ### 2.2 选择 2：检测并下载镜像
 
 - 读取现有 `output/manifests/accelerated-images.tsv`，不重复询问版本和插件。
-- DaoCloud 通过标准 Registry manifest 和匿名 Bearer Token 检查目标架构是否真实存在，不只是检查 tag。
-- UCloud 通过 `GetImageTag` 检查 tag，并在 API 调用前阻止 ARM64。
+- DaoCloud 和 gh-proxy 均通过标准 Registry manifest 和匿名 Bearer Token 检查目标架构是否真实存在，不只是检查 tag。两者都是前缀代理模式（DaoCloud 拼接 `m.daocloud.io/<原始镜像>`，gh-proxy 拼接 `gh-proxy.org/docker/<原始镜像>`），拉取的镜像 digest 与官方一致。
+- UCloud 通过 `GetImageTag` 检查 tag，并在 API 调用前阻止 ARM64：ARM64 目标下加速源菜单会**直接隐藏 UCloud**；上次配置是 UCloud 而本次架构为 ARM64 时，沿用配置会自动回退到 DaoCloud 并提示。
+- **加速源切换自动重映射**：TSV 是生成清单时的产物，检测时换了加速源（如 DaoCloud → gh-proxy），程序会按原始镜像重新计算加速地址并回写 TSV，无需重新生成清单；镜像 digest 不变，往返切换无损。
 - 全部检测通过后，输入 `y` 才会调用本机 Docker 下载、恢复原始镜像名并按 master/node 打包。
 - **拉取自动重试**：单个镜像 `docker pull` 失败（镜像站回源中断，典型报错 `short read: expected N bytes but got M: unexpected EOF`）会按 5s → 15s → 30s 间隔重试 3 次，共 4 次尝试。
 - **单镜像失败不中断整轮**：失败的镜像记录在案，继续拉取后面的镜像，结束时汇总"完成 N/M、失败清单"。
@@ -184,6 +186,8 @@ Debian 系与麒麟在首次实跑时必须确认的点：
 | Kubernetes 三件套 | 跟随用户输入 | 无 |
 | Flannel / Calico | 跟随清单解析结果 | `FLANNEL_VERSION` / `CALICO_VERSION` |
 
+**组件版本不需要用户选择，工具会按 K8s 版本自动校验兼容性**（校验不通过直接报错，离线包不会带病生成）：containerd 按 [官方支持矩阵](https://github.com/containerd/containerd/blob/main/RELEASES.md) 核对最低版本——K8s 1.32→2.0.1+、1.33→2.0.4+、1.34→2.0.6+、1.35→2.1.5+、1.36→2.2.0+、1.37+→2.3.0+/2.4.0+；K8s 1.25–1.31 官方未列最低线，按 CRI v1 硬边界要求 containerd 1.6.15+（建议 1.7.24+）。另有两条硬边界：containerd 2.x 不能配 K8s ≤ 1.24（2.0 移除 CRI v1alpha2）、containerd 1.x 不能配 K8s ≥ 1.36（kubelet 移除 v1.y 支持）。runc/CNI/nerdctl 跟随 containerd 生态发布、无独立 K8s 矩阵，仅做格式校验。校验结论会写进安装包计划、`offline-packages.yaml`（`component_compat_note`）并在终端展示。
+
 例如：
 
 ```bash
@@ -194,11 +198,13 @@ CALICO_VERSION=v3.33.1 go run k8s-offline-install.go
 
 RPM 收集使用 `dnf --forcearch <目标架构> install --downloadonly`（fakeroot + 容器原生 repo 复制 + 动态 `--releasever`）；DEB 收集使用 `apt-rdepends` 计算依赖闭包，按 `pkg:arch=ver` 逐个下载目标架构包。节点包包含 chrony、bash-completion 和代理模式对应的系统包，避免完全离线时 playbook 再访问系统软件源。Ansible wheel 使用 `pip download` 多 `--platform` 标签收集。
 
-### 4.1 kube-proxy 自动模式
+### 4.1 kube-proxy 模式：向导选择 + 版本自动推荐
 
-工具根据官方功能成熟度和推荐自动选择，**不是简单跟随各版本默认的 iptables**：
+向导在选定 Kubernetes 版本后会询问 kube-proxy 模式：先提示「K8s vX.Y.Z 的 kube-proxy 自动推荐模式：xxx」及依据，回车即采纳推荐，也可改选另一种（如 v1.38.0 最新版仍选 `iptables`——官方同样支持）。选择的模式会同步影响三处：RPM/DEB 里打包的系统包（`iptables` 或 `nftables`）、`kube-proxy-config.yaml`、bundle 内 playbook 的 `kube_proxy_mode`。
 
-| Kubernetes 版本 | 自动模式 | 节点系统包 | 官方依据 |
+不选择时按官方功能成熟度自动推荐，**不是简单跟随各版本默认的 iptables**：
+
+| Kubernetes 版本 | 自动推荐 | 节点系统包 | 官方依据 |
 |---|---|---|---|
 | v1.25–v1.28 | `iptables` | `iptables` | 没有 nftables 后端，使用稳定模式 |
 | v1.29–v1.30 | `iptables` | `iptables` | nftables 为 Alpha，不自动用于生产 |
@@ -206,11 +212,13 @@ RPM 收集使用 `dnf --forcearch <目标架构> install --downloadonly`（faker
 | v1.33–v1.35 | `nftables` | `nftables` | nftables 自 v1.33 GA，功能完整且适用于生产环境 |
 | v1.36+ | `nftables` | `nftables` | 官方推荐 nftables；该分支包含此前未全部回移植的性能和扩展性修复 |
 
-配套 playbook 使用相同的版本规则，自动生成 `kubeadm-init.yaml`，通过 `kubeadm init --config` 写入 `KubeProxyConfiguration.mode`。安装包中的 `kube-proxy-config.yaml` 和 `offline-packages.yaml` 记录本次模式及依据。
+自动推荐为 `iptables` 的老版本（v1.30 及以前）不提供 nftables 选项；v1.31 起两种模式均可选。
+
+配套 playbook 使用相同的版本规则，自动生成 `kubeadm-init.yaml`，通过 `kubeadm init --config` 写入 `KubeProxyConfiguration.mode`。安装包中的 `kube-proxy-config.yaml` 和 `offline-packages.yaml` 记录本次模式及依据。向导的选择会记入生成状态（`output/manifests/k8s-offline-install-state.yaml` 的 `kube_proxy_mode`），「沿用上次配置」和主菜单 `3` 补下载时自动带上。
 
 **nftables 运行前提：所有节点 Linux 内核 >= 5.13、`nft --version` >= 1.0.1。** playbook 会在初始化前检查；Rocky/RHEL 8、麒麟 V10 等常见旧内核系统需要特别确认，不能只安装 `nftables` 包就直接运行。
 
-可通过 `KUBE_PROXY_MODE=iptables|nftables` 显式覆盖，默认 `auto`；其他模式会直接报错。手动覆盖时，Ansible `group_vars/all.yml` 的 `kube_proxy_mode` 也要改成相同值。
+非交互场景可通过 `KUBE_PROXY_MODE=iptables|nftables` 环境变量覆盖（优先级高于向导选择）；设为非法值或对老版本强制 `nftables` 会直接报错。部署端 bundle 内 playbook 的 `kube_proxy_mode` 已预填为字面量具体值，`k8s-offline-deploy.sh` 会与 `offline-packages.yaml` 严格核对。
 
 官方依据：[kube-proxy 的 NFTables 模式](https://kubernetes.io/zh-cn/blog/2025/02/28/nftables-kube-proxy)、[虚拟 IP 和服务代理](https://kubernetes.io/zh-cn/docs/reference/networking/virtual-ips/)。
 
@@ -222,7 +230,7 @@ RPM 收集使用 `dnf --forcearch <目标架构> install --downloadonly`（faker
 go run k8s-offline-install.go
 ```
 
-选择 `1`，输入架构、Kubernetes 版本、插件和 DaoCloud。生成清单后：
+选择 `1`，输入架构、Kubernetes 版本、kube-proxy 模式（回车采纳自动推荐）、插件和 DaoCloud。生成清单后：
 
 1. 选择客户节点的操作系统。
 2. 核对组件版本和下载计划，在“是否现在下载以上 Ansible 完全离线安装包”后输入 `y`。
@@ -318,6 +326,14 @@ output/archives/k8s-offline-packages-rocky10-v1.38.0-linux-arm64/
 ```
 
 bundle 内部平铺包含两个单包及各自 SHA256，并内嵌 `k8s-offline-deploy.sh` 和全套离线版 `playbook/`（版本变量按本次离线包预填）——上传三个文件（bundle、`.sha256`、`k8s-offline-deploy.sh`）即可完成部署。镜像包实际版本与安装包不一致时不会生成 bundle，也不会误删单独包。后续遇到相同 Kubernetes 版本、目标系统和架构的环境，可直接复用对应 bundle；网络插件及组件版本以包内 `offline-packages.yaml` 和插件清单为准。bundle 本身也纳入同名覆盖确认。
+
+**脚本或 playbook 修复后无需重新收集：**
+
+```bash
+go run k8s-offline-install.go --repack
+```
+
+`--repack` 从现有 bundle 解出两个单包（资源不动），嵌入**当前目录最新的** `k8s-offline-deploy.sh` 与 `playbook/`，重新打包并生成 SHA256。前提：在本项目目录内执行，且 `output/archives/` 下已有 bundle。改了 playbook 或部署脚本后用它刷新交付物，1GB 级资源包不用重新下载；单包内容（RPM、镜像）与原 bundle 完全一致。
 
 ### 服务器端一键脚本（推荐）
 
@@ -437,12 +453,12 @@ k8s-ansible-venv/bin/pip install --no-index \
 offline_mode: true
 k8s_version: "v1.37.4"
 k8s_minor: "1.37"
-kube_proxy_mode: "{{ 'nftables' if k8s_minor is version('1.31', '>=') else 'iptables' }}"
-kubeadm_config_api_version: "{{ 'v1beta4' if k8s_minor is version('1.31', '>=') else 'v1beta3' }}"
+kube_proxy_mode: "nftables"   # 部署 bundle 里已预填为收集时确定的字面量值
+kubeadm_config_api_version: "v1beta4"
 pause_version: "3.10.2"  # 示例；以本次生成的 output/manifests/k8s-offline-install.md 为准
 ```
 
-同时核对 `containerd_version`、`runc_version`、`cni_plugins_version`、`nerdctl_version` 与安装包中的 `offline-packages.yaml` 一致。新版 playbook 会按 `k8s_minor` 自动计算 `kube_proxy_mode` 和 `kubeadm_config_api_version`，并通过 `kubeadm init --config` 应用；如果使用手动覆盖模式，必须同时核对 `kube_proxy_mode`。
+同时核对 `containerd_version`、`runc_version`、`cni_plugins_version`、`nerdctl_version` 与安装包中的 `offline-packages.yaml` 一致。通过 bundle 部署时 `kube_proxy_mode` / `kubeadm_config_api_version` 已按收集时用户的选择预填为具体值，`k8s-offline-deploy.sh` 会与 `offline-packages.yaml` 核对，正常无需改动；仅在手动换模式时同步修改两处。playbook 通过 `kubeadm init --config` 应用模式。
 
 然后按配套离线笔记完成以下改造：
 
@@ -544,6 +560,8 @@ bash k8s-offline-deploy.sh --uninstall
 
 ## 6. 加速源与 UCloud 凭据
 
+加速源优先级：**DaoCloud / gh-proxy（免费匿名，双保险）为主力，UCloud 为最终备选**（需要 AK/SK、目标仓库名配置，且仅支持 AMD64；ARM64 目标全程不可见）。
+
 `image-acceleration.yaml` 示例：
 
 ```yaml
@@ -551,6 +569,11 @@ image_acceleration:
   daocloud:
     enabled: true
     acceleration_domain: "m.daocloud.io"
+  ghproxy:
+    # gh-proxy.org 免费公益加速：前缀代理模式（与 DaoCloud 同构）
+    # 地址固定为 gh-proxy.org/docker/<原始镜像>，无需凭据
+    enabled: true
+    acceleration_domain: "gh-proxy.org"
   ucloud:
     enabled: true
     acceleration_domain: "uhub.service.ucloud.cn"
@@ -562,7 +585,7 @@ image_acceleration:
 
 多个平台可同时启用，表示出现在运行时菜单；每次选择一个。全部关闭时只生成原始镜像清单，选项 2 不可用，但安装包收集不受影响。
 
-DaoCloud 不需要凭据。UCloud 的每个变量按以下顺序读取：
+DaoCloud 和 gh-proxy 不需要凭据。gh-proxy 的 `acceleration_domain` 固定为 `gh-proxy.org`（gh-proxy.com 与 gh-proxy.org 为同一服务，容器镜像代理统一走 org 域名），改写成其他值会直接报错。UCloud 的每个变量按以下顺序读取：
 
 1. 当前目录 `.env`。
 2. 系统环境变量。
