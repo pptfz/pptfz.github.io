@@ -197,7 +197,7 @@
         dest: "{{ download_dir }}/debs/"
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 
-    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载，同版本已装自动跳过）
+    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁用软件源，同版本已装自动跳过）
       # 与 RPM 分支的 offline_rpm_install_cmd 同一套语义：
       #   1) 同版本已装的包不再传给 apt-get；全部已装时连 apt-get 都不拉起（重跑零风险、零耗时）。
       #   2) 排除基础系统包：收集端用 apt-rdepends 抓的是**完整递归依赖闭包**，debs/ 里会带
@@ -228,9 +228,17 @@
               ;;
           esac
           ver="$(dpkg-deb -f "$f" Version 2>/dev/null || true)"
-          if [ -n "$ver" ] && [ "$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)" = "$ver" ]; then
-            SKIPPED_INSTALLED=$((SKIPPED_INSTALLED + 1))
-            continue
+          # dpkg 的 rc（deinstall ok config-files）状态仍能查到 Version，不能据此判定已安装。
+          # install 和 hold 都是已安装状态（03 会执行 apt-mark hold）；只有版本一致时才跳过。
+          # 卸载残留或半配置状态必须重新安装，不能仅凭 Version 跳过。
+          installed="$(dpkg-query -W -f='${Status}|${Version}' "$pkg" 2>/dev/null || true)"
+          if [ -n "$ver" ]; then
+            case "$installed" in
+              "install ok installed|$ver"|"hold ok installed|$ver")
+                SKIPPED_INSTALLED=$((SKIPPED_INSTALLED + 1))
+                continue
+                ;;
+            esac
           fi
           FILES="$FILES $f"
           NEED=$((NEED + 1))
@@ -240,7 +248,20 @@
           exit 0
         fi
         echo "待安装本地 DEB：${NEED} 个（另有 ${SKIPPED_INSTALLED} 个同版本已安装、${SKIPPED_BASE} 个基础系统包被跳过）" >&2
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download --no-install-recommends $FILES
+        # Ubuntu 22.04 APT 2.4 实测：--no-download 与本地 DEB 依赖求解组合会误报
+        # "Unable to fetch some archives"，甚至 "Pathname to install is not absolute"。
+        # 不能靠它保证离线。改为给本次 apt-get 单独指定空 sourcelist/sourceparts：
+        # 软件源被彻底禁用，所有包只能来自显式传入的本地 DEB；缺依赖会直接报包名。
+        # List-Cleanup=0 防止空源配置清理节点原有的 /var/lib/apt/lists 缓存。
+        EMPTY_APT_DIR="$(mktemp -d)"
+        trap 'rm -rf -- "$EMPTY_APT_DIR"' EXIT
+        : > "$EMPTY_APT_DIR/sources.list"
+        mkdir -p "$EMPTY_APT_DIR/sources.list.d"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          -o Dir::Etc::sourcelist="$EMPTY_APT_DIR/sources.list" \
+          -o Dir::Etc::sourceparts="$EMPTY_APT_DIR/sources.list.d" \
+          -o APT::Get::List-Cleanup=0 \
+          $FILES
       register: deb_local_install
       changed_when: "'待安装本地 DEB' in (deb_local_install.stderr | default(''))"
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
@@ -252,7 +273,7 @@
         tool="{{ 'nft' if kube_proxy_mode == 'nftables' else 'iptables' }}"
         if ! command -v "$tool" >/dev/null 2>&1 && [ ! -x "/usr/sbin/$tool" ]; then
           echo "缺失 kube-proxy {{ kube_proxy_mode }} 模式所需的用户态工具：$tool" >&2
-          echo "排查：在节点手动执行 apt-get install -y --no-download --no-install-recommends {{ download_dir }}/debs/*.deb，观察哪些包被跳过" >&2
+          echo "排查：确认 {{ download_dir }}/debs 与离线包内 debs/ 完整一致；本任务已禁用全部 APT 软件源，不会联网补齐缺失依赖" >&2
           echo "若 {{ kube_proxy_mode }} 相关包因依赖被跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机按该目标系统重新收集" >&2
           exit 1
         fi

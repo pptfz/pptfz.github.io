@@ -29,7 +29,7 @@ output/ 统一产物目录
    ├── archives/                         ← 按版本、系统和架构分目录保存压缩包及 SHA256
    │     └── k8s-offline-packages-<系统>-<K8s版本>-linux-<架构>/
    │           ├── k8s-offline-packages-<系统>-<K8s版本>-linux-<架构>.tar.gz（及 .sha256）
-   │           │     └── containerd/runc/CNI/nerdctl + 插件 YAML + 节点 rpms/debs + 控制机 ansible-rpms/ansible-debs
+   │           │     └── containerd/runc/CNI/nerdctl + 插件 YAML + 节点 rpms/debs + 控制机 ansible-pip-pkgs
    │           ├── k8s-accelerated-images-linux-<架构>.tar.gz（及 .sha256）
    │           │     └── images-master/ + images-node/
    │           └── k8s-offline-bundle-<去v版本>-<系统>-<架构>.tar.gz（及 .sha256，两个单包齐全时）
@@ -404,7 +404,7 @@ output/archives/k8s-offline-packages-<目标系统>-<K8s版本>-linux-<架构>/
 
 两类单包都就绪且镜像包内实际版本与安装包一致时，还会在同一版本归档目录生成 `k8s-offline-bundle-<版本>-<目标系统>-<架构>.tar.gz` 及 SHA256，例如 `output/archives/k8s-offline-packages-rocky10-v1.38.0-linux-arm64/k8s-offline-bundle-1.38.0-rocky10-arm64.tar.gz`。整合包内平铺包含两个单包及各自 SHA256，可用于相同版本、系统和架构环境的直接复用；配套包缺失或版本不一致时不生成。
 
-安装包中直接包含 containerd/runc/CNI/nerdctl、插件 YAML、节点 `rpms/` 或 `debs/`；节点系统包包含 kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、代理模式对应的用户态工具和解析出的依赖。控制机 Ansible 包独立放在 `ansible-rpms/` 或 `ansible-debs/`，优先收集 `ansible-core`，仓库无候选时回退 `ansible`，同时包含 Python 和依赖；实际选择见 `ansible-package.txt`，节点/控制机环境和代理模式见 `offline-packages.yaml`。解压方法见第 7 节，组件版本必须与 `group_vars/all.yml` 对齐。
+安装包中直接包含 containerd/runc/CNI/nerdctl、插件 YAML、节点 `rpms/` 或 `debs/`；节点系统包包含 kubeadm/kubelet/kubectl、kubernetes-cni、cri-tools、chrony、bash-completion、代理模式对应的用户态工具和解析出的依赖。控制机 Ansible 及 Python 依赖统一放在 `ansible-pip-pkgs/`，由部署脚本通过 `venv --without-pip` 和包内 pip wheel 离线引导安装；节点/控制机环境和代理模式见 `offline-packages.yaml`。解压方法见第 7 节，组件版本必须与 `group_vars/all.yml` 对齐。
 
 组件版本无需用户选择，Go 工具按 K8s 版本自动校验兼容性（不匹配直接报错）：containerd 按 [官方支持矩阵](https://github.com/containerd/containerd/blob/main/RELEASES.md) 核对最低版本（K8s 1.32→2.0.1+、1.33→2.0.4+、1.34→2.0.6+、1.35→2.1.5+、1.36→2.2.0+、1.37+→2.3.0+/2.4.0+；1.25–1.31 按 CRI v1 硬边界 1.6.15+）；另有两条硬边界——containerd 2.x 不配 K8s ≤ 1.24（CRI v1alpha2 被移除）、containerd 1.x 不配 K8s ≥ 1.36（kubelet 移除 v1.y 支持）。校验结论写入 `offline-packages.yaml` 的 `component_compat_note` 并在终端展示。runc/CNI/nerdctl 跟随 containerd 生态、无独立 K8s 矩阵，仅做格式校验。
 
@@ -644,7 +644,7 @@ RedHat 分支的 6 个任务加 when（其余 RedHat 任务不动）：
         dnf -y localinstall {{ download_dir }}/rpms/*.rpm --disableexcludes=kubernetes
 ```
 
-Debian 分支离线：仓库配置、版本校验和在线 `apt install` 任务追加 `not (offline_mode | bool)`；本地安装统一使用 6.6 的 `apt-get --no-download .../debs/*.deb`。不要只用 `dpkg -i` 后再执行可能联网的 `apt-get -f install`，前者不能自行表达完整依赖修复，后者在离线机上会失败。
+Debian 分支离线：仓库配置、版本校验和在线 `apt install` 任务追加 `not (offline_mode | bool)`；本地安装统一使用 6.6 的**空软件源 + 本地 DEB**方式，APT 只能使用显式传入的本地文件。不要只用 `dpkg -i` 后再执行可能联网的 `apt-get -f install`，前者不能自行表达完整依赖修复，后者在离线机上会失败。Ubuntu 22.04 APT 2.4 的 `--no-download` 与本地 DEB 依赖求解组合实测会误报 `Unable to fetch some archives`，不再使用。
 
 ### 6.4 改造点三：04 号 play 的 crictl pull → ctr import
 
@@ -750,10 +750,20 @@ flannel 的 Deployment 资源里没写 `imagePullPolicy`，tag 非 `latest` 时�
         dest: "{{ download_dir }}/debs/"
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 
-    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁止下载）
+    - name: 离线 | Ubuntu/Debian 从本地 DEB 安装（禁用软件源）
       ansible.builtin.shell: |
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download \
-          --no-install-recommends {{ download_dir }}/debs/*.deb
+        # $FILES 为经过安装状态、版本和基础系统包筛选后的本地 DEB 绝对路径，完整筛选见正式 01-prepare.yml。
+        # 跳过条件要求版本一致，且 ${Status} 为 install ok installed 或 hold ok installed。
+        # 03 会执行 apt-mark hold；rc 状态虽能查到 Version，但仍需重新安装。
+        EMPTY_APT_DIR="$(mktemp -d)"
+        trap 'rm -rf -- "$EMPTY_APT_DIR"' EXIT
+        : > "$EMPTY_APT_DIR/sources.list"
+        mkdir -p "$EMPTY_APT_DIR/sources.list.d"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          -o Dir::Etc::sourcelist="$EMPTY_APT_DIR/sources.list" \
+          -o Dir::Etc::sourceparts="$EMPTY_APT_DIR/sources.list.d" \
+          -o APT::Get::List-Cleanup=0 \
+          $FILES
       when: ansible_facts['os_family'] == 'Debian' and offline_mode | bool
 ```
 
@@ -767,33 +777,33 @@ flannel 的 Deployment 资源里没写 `imagePullPolicy`，tag 非 `latest` 时�
       when: not (offline_mode | bool)
 ```
 
-后面的 NTP 配置和 chrony 启动任务保持原逻辑。04 号 play 原「安装 bash-completion」任务同样追加 `when: not (offline_mode | bool)`，只跳过包管理器安装，后续 kubectl 补全配置仍正常执行。`apt-get --no-download` 在缺少依赖时会直接失败，而不是偷偷联网，便于发现“收集系统/版本与客户机不一致”的问题。
+后面的 NTP 配置和 chrony 启动任务保持原逻辑。04 号 play 原「安装 bash-completion」任务同样追加 `when: not (offline_mode | bool)`，只跳过包管理器安装，后续 kubectl 补全配置仍正常执行。空 `sourcelist`/`sourceparts` 让 APT 无法使用任何远程仓库，本地闭包不完整时会直接报缺失依赖；`APT::Get::List-Cleanup=0` 保留节点原有 APT 索引缓存。该写法已用当前离线包的 86 个 DEB 在 Ubuntu 22.04 ARM64 容器实测：旧 `--no-download` 命令复现 `Unable to fetch some archives`，新命令安装成功且显示 `Need to get 0 B`。状态判断同时覆盖普通安装、版本锁定和卸载残留：`install ok installed` 与 `hold ok installed` 均为已安装，03 不得把 held 包误报缺失，01 在 hold 下重复执行为待安装 0；`deinstall ok config-files` 等 rc 状态仍需重新安装。99 号卸载 play 的安装包识别与残留检查同样兼容 hold。
 
 ### 6.7 控制机没有 ansible 命令时的离线安装
 
-Ansible 只运行在控制机，受管 master/node 不需要安装。新版 Go 工具已单独收集 `ansible-rpms/` 或 `ansible-debs/`，其中包含 `ansible-core`（无候选时回退 `ansible`）、Python 和依赖。两个压缩包解压后，在控制机按实际包格式执行一种命令：
+Ansible 只运行在控制机，受管 master/node 不需要安装。当前版本统一收集 `ansible-pip-pkgs/`（`ansible`、`pip`、`setuptools`、`wheel` 及 Python 依赖），不再使用 `ansible-rpms/`、`ansible-debs/` 或 `ansible-package.txt`。控制机只需有 Python 3，无需 `ensurepip`/`python3-venv` 的 pip 组件，也无需联网：
 
 ```bash
-# RPM：RHEL/Rocky/Alma/麒麟控制机
 cd k8s-ansible
-sudo dnf -y localinstall --disablerepo='*' k8s-pkgs/ansible-rpms/*.rpm
-
-# DEB：Ubuntu/Debian 控制机（不要与上面的 RPM 命令同时执行）
-# sudo apt-get install -y --no-download --no-install-recommends k8s-pkgs/ansible-debs/*.deb
-
-ansible --version
-ansible-playbook --version
+python3 -m venv --without-pip k8s-ansible-venv
+PIP_WHL="$(find k8s-pkgs/ansible-pip-pkgs -maxdepth 1 -name 'pip-*-py3-none-any.whl' | head -1)"
+k8s-ansible-venv/bin/python "$PIP_WHL/pip" \
+  install --no-index --find-links=k8s-pkgs/ansible-pip-pkgs pip
+k8s-ansible-venv/bin/pip install --no-index \
+  --find-links=k8s-pkgs/ansible-pip-pkgs ansible
+k8s-ansible-venv/bin/ansible --version
+k8s-ansible-venv/bin/ansible-playbook --version
 ```
 
-`ansible-package.txt` 记录实际收集的是 `ansible-core` 还是 `ansible`，`offline-packages.yaml` 的 `ansible_control` 记录收集时使用的系统、架构和镜像。若安装时报缺依赖，应检查控制机与该记录是否一致，不能用节点包或其他发行版的包凑依赖。
+`k8s-offline-deploy.sh` 会自动完成上述过程并复用已有虚拟环境。wheel 必须按控制机操作系统和架构收集，不能拿节点 DEB/RPM 或其他平台的 wheel 凑依赖。
 
-:::warning 不要把 Ansible 包分发到所有节点
-节点只使用 `rpms/` 或 `debs/`；`ansible-rpms/`、`ansible-debs/` 和 `ansible-package.txt` 只留在控制机。RPM 的 `--disablerepo='*'` 与 DEB 的 `--no-download` 都是为了防止安装过程访问公网。
+:::warning 不要把控制机 Ansible 依赖分发到所有节点
+节点只使用 `rpms/` 或 `debs/`；`ansible-pip-pkgs/` 只留在控制机。RPM 的 `--disablerepo='*'` 与 DEB 的空软件源配置都是为了防止安装过程访问公网。
 :::
 
 ## 7. 离线部署执行步骤（测试清单）
 
-服务器端推荐使用 `k8s-offline-install/k8s-offline-deploy.sh`。把该脚本、一个 `k8s-offline-bundle-*.tar.gz` 和对应 SHA256 上传到任意目录即可，也可使用已解出的两个单包；先执行 `bash k8s-offline-deploy.sh` 完成整合包及内部单包校验、资源解压、Ansible 离线安装及 `inventory.ini` 模板生成；手工替换清单中的示例 IP/主机名并删除 `CHANGE_ME`，核对 `group_vars/all.yml` 后，再执行 `bash k8s-offline-deploy.sh --deploy`。脚本自动检查脚本目录、当前目录、其中的 `archives/` 及下一级 `k8s-offline-packages-*-linux-*` 版本归档目录，不固定 `/data/k8s`，版本或架构不一致会停止。检测到已有 `k8s-pkgs/` 或 `inventory.ini` 时会询问是否覆盖：`y` 替换并保留 `.backup.*` 备份，回车/`n` 保留原文件。仍需准备配套 `site.yml`、`plays/` 和 `group_vars/all.yml`，它们不包含在资源压缩包中。
+服务器端推荐使用 `k8s-offline-install/k8s-offline-deploy.sh`。把该脚本、一个 `k8s-offline-bundle-*.tar.gz` 和对应 SHA256 上传到任意目录即可，也可使用已解出的两个单包；先执行 `bash k8s-offline-deploy.sh` 完成整合包及内部单包校验、资源解压、Ansible 离线安装及 `inventory.ini` 模板生成。Ubuntu/Debian 的 `sh` 通常是 `dash`，不支持 `pipefail`；脚本入口已兼容，误用 `sh k8s-offline-deploy.sh` 时会自动切换到 Bash 并保留全部参数。手工替换清单中的示例 IP/主机名并删除 `CHANGE_ME`，核对 `group_vars/all.yml` 后，再执行 `bash k8s-offline-deploy.sh --deploy`。生产环境无需开放 root 远程登录：在 `[k8s_cluster:vars]` 设置 `ansible_user=实际普通用户`、`ansible_become_method=sudo`、`ansible_become_user=root`（是否提权由各 play 的 `become: true` 控制，不在 inventory 全局打开），控制机用密钥 SSH 到节点；NOPASSWD sudo 直接部署，密码 sudo 使用 `bash k8s-offline-deploy.sh --deploy --ask-become-pass`（卸载同理加 `-K`）。脚本会先检查所有节点的 SSH 和 root/sudo 提权，再执行 playbook。控制机本身也可用普通用户运行脚本，只在本机校时需要 sudo。脚本自动检查脚本目录、当前目录、其中的 `archives/` 及下一级 `k8s-offline-packages-*-linux-*` 版本归档目录，不固定 `/data/k8s`，版本或架构不一致会停止。检测到已有 `k8s-pkgs/` 或 `inventory.ini` 时会询问是否覆盖：`y` 替换并保留 `.backup.*` 备份，回车/`n` 保留原文件。仍需准备配套 `site.yml`、`plays/` 和 `group_vars/all.yml`，它们不包含在资源压缩包中。
 
 以下为不使用脚本时的手动命令：
 
@@ -811,19 +821,21 @@ cd ../../..
 mkdir -p k8s-ansible/k8s-pkgs
 tar -xzf k8s-offline-packages-*.tar.gz -C k8s-ansible/k8s-pkgs/
 tar -xzf k8s-accelerated-images-linux-*.tar.gz -C k8s-ansible/k8s-pkgs/
-# 核对：二进制和插件 YAML 平铺，节点 rpms/debs、控制机 ansible-rpms/ansible-debs、
-#       ansible-package.txt、images-master/、images-node/ 均存在
+# 核对：二进制和插件 YAML 平铺，节点 rpms/debs、控制机 ansible-pip-pkgs、
+#       images-master/、images-node/ 均存在
 
 # ===== 控制机 =====
-# 0. 没有 ansible 命令时，按 6.7 从 ansible-rpms/ 或 ansible-debs/ 本地安装
+# 0. 没有 ansible 命令时，按 6.7 用 ansible-pip-pkgs/ 离线创建虚拟环境
 # 1. group_vars/all.yml：offline_mode: true；K8s/pause/containerd/runc/CNI/nerdctl 版本与产物一致
 #    kube_proxy_mode 按 k8s_minor 自动判断；手动覆盖时须与 offline-packages.yaml 一致
 # 2. 按 6.2~6.6 改造 playbook，包含本地 RPM/DEB 与系统包安装；Calico 按 2.5 节替换清单任务
-# 3. inventory.ini 改节点 IP，SSH 免密照旧
+# 3. inventory.ini 改节点 IP；生产环境配置普通用户 ansible_user + become/sudo，无需 root 远程登录
 ansible --version
-ansible all -i inventory.ini -m ping            # 连通性
+ansible all -i inventory.ini -m ping -e ansible_become=false  # SSH 连通性
+ansible all -i inventory.ini -b -m shell -a 'test "$(id -u)" -eq 0'  # root/sudo 提权检查
 ansible-playbook -i inventory.ini site.yml --syntax-check
 ansible-playbook -i inventory.ini site.yml      # 全程内网，失败即中止，可重跑
+# 密码 sudo：提权检查和正式 playbook 加 --ask-become-pass（-K）
 
 # ===== 部署后抽查（任意节点）=====
 crictl images | grep -c registry.k8s.io         # master 应 ≥7

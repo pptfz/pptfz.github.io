@@ -347,12 +347,14 @@ go run k8s-offline-install.go --repack
 
 脚本自动检查**脚本所在目录**和**执行时当前目录**，支持其中的 `archives/` 子目录，以及下一级 `k8s-offline-packages-*-linux-*` 版本归档目录。在 `archives/<版本归档目录>/` 中找到压缩包时，部署目录是 `archives/` 的上级，资源解压到该部署目录的 `k8s-pkgs/`，机器清单也生成在这里，不会混入压缩包目录。上传 bundle 时无需手工解开，脚本会校验整合包、临时读取并校验内部两个单包，结束后清理临时目录；如果已经手工解开，也能直接使用两个单包。也可用 `K8S_OFFLINE_DIR=/实际目录` 显式指定查找起点。
 
-第一次执行只做准备，不会部署集群：
+第一次执行只做准备，不会部署集群。**控制机本身不需要 root**：用对上传目录有写权限的普通用户运行即可，Ansible 也安装在该目录的虚拟环境中；只有确实需要校正控制机系统时间时才会调用本机 sudo。
 
 ```bash
 # 进入上传目录（任意路径均可）后执行
 bash k8s-offline-deploy.sh
 ```
+
+推荐使用 Bash。Ubuntu/Debian 的 `/bin/sh` 通常是 `dash`，不支持 `pipefail`；脚本入口已做兼容，即使执行 `sh k8s-offline-deploy.sh` 也会自动切换到 Bash，并原样保留 `--deploy`、`-K` 等参数。若系统完全没有 Bash，会在执行任何部署操作前明确报错。
 
 脚本依次执行：SHA256 校验（上传了 `.sha256` 时）、安装包/镜像包版本核对、解压、准备 Ansible（详见下文）、生成 `inventory.ini`。如果发现安装包和镜像包的 Kubernetes 版本不同，会直接停止，不会混用。
 
@@ -369,7 +371,20 @@ k8s-node02 ansible_host=192.168.10.12
 [k8s_cluster:children]
 k8s_master
 k8s_nodes
+
+[k8s_cluster:vars]
+# 生产环境推荐普通用户密钥 SSH + sudo，不需要允许 root 远程登录。
+# 改成节点上实际存在的部署账号；所有节点也可分别在主机行设置 ansible_user。
+ansible_user=ops
+ansible_become_method=sudo
+ansible_become_user=root
+ansible_ssh_private_key_file=~/.ssh/id_ed25519
 ```
+
+- **NOPASSWD sudo**：直接执行 `bash k8s-offline-deploy.sh --deploy`。
+- **需要密码的 sudo**：执行 `bash k8s-offline-deploy.sh --deploy --ask-become-pass`（简写 `-K`），按提示输入提权密码；卸载同样支持 `--uninstall -K`。提权预检和正式 playbook 是独立的 Ansible 进程，可能分别提示输入密码。该参数只处理节点 sudo 密码，不代替 SSH 认证，SSH 仍推荐密钥。
+- **root 直连**：设置 `ansible_user=root` 仍兼容；不配置 `ansible_user` 时 Ansible 默认使用控制机当前用户名连接。所有安装/卸载 play 已声明 `become: true`，root 下重复提权无副作用。
+- 部署脚本会在修改节点前依次检查 SSH 连通性和所有节点的 root/sudo 提权能力，sudoers 未授权、密码缺失或提权失败会直接停止，不会等到安装中途才报错。不要把 sudo 密码明文写进 `inventory.ini`；如使用密码管理，应交给 Ansible Vault。
 
 同时核对 `group_vars/all.yml`：`offline_mode: true`，Kubernetes、pause、containerd、runc、CNI、nerdctl 和代理模式必须与本次离线包一致。脚本只检查，不会改写该配置。检测到已有 `k8s-pkgs/` 或 `inventory.ini` 时会询问是否覆盖：输入 `y` 使用本次压缩包或新模板替换，并保留带时间戳的 `.backup.*` 备份；直接回车或输入 `n` 则保留原文件。保留的资源版本或内容与本次压缩包不一致时仍会停止，避免混用。
 
@@ -390,13 +405,20 @@ k8s_nodes
 - **dnf 报 "The operation would result in removing the following protected packages: systemd, systemd-udev"**：离线包里的 systemd/kernel 系 RPM 与节点已装版本冲突，dnf 因受保护包机制整体拒绝。现在安装前按包名跳过 `systemd*`、`kernel*`，其余照常安装。
 - 同时加 `--disablerepo='*'` 彻底不访问网络（避免元数据超时拖慢），仍有冲突时用 `--skip-broken` 兜底重试一次。
 
+**DEB 完全离线安装加固。** Ubuntu 22.04 的 APT 2.4 使用 `--no-download` 安装带依赖闭包的本地 DEB 时，实测可能误报 `Unable to fetch some archives` 或 `Pathname to install is not absolute`。01 号 play 已改为给本次 APT 单独指定空 `sourcelist` 和 `sourceparts`，彻底禁用远程仓库，只安装显式传入的本地 DEB；`APT::Get::List-Cleanup=0` 保留节点原有索引缓存。使用当前 86 个 DEB 在 Ubuntu 22.04 ARM64 容器完成了新旧命令对照：旧命令复现失败，新命令显示 `Need to get 0 B` 并安装成功；`dash` 下第二遍执行时 83 个同版本包和 3 个基础系统包全部跳过，不再调用 APT。
+
 配置完成后正式部署：
 
 ```bash
 bash k8s-offline-deploy.sh --deploy
 ```
 
-该模式先检查 playbook 和配置，再依次执行 `ansible all -m ping`、`ansible-playbook --syntax-check` 和正式 `ansible-playbook`。控制机与 master 分离时，部署结束后的 `kubectl` 检查应在 master 上执行。
+该模式先检查 playbook 和配置，再依次执行 `ansible all -m ping`、所有节点 root/sudo 提权检查、`ansible-playbook --syntax-check` 和正式 `ansible-playbook`。控制机与 master 分离时，部署结束后的 `kubectl` 检查应在 master 上执行。普通 sudo 用户应显式指定管理员凭证，不依赖 `/root/.kube/config` 或 sudo 对 HOME 的处理；root 用户可省略命令前的 `sudo`：
+
+```bash
+sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide
+sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get pods -A
+```
 
 **重复执行 `--deploy` 不会重新解压整合包。** 脚本检测到 `k8s-pkgs/`（含 `offline-packages.yaml`）、`inventory.ini` 和 playbook 都已就位且版本与本次压缩包一致时，直接跳过 SHA256 校验和 1GB 级解包，秒级进入部署检查。资源或版本不匹配时才回退到完整准备流程。
 
@@ -438,10 +460,15 @@ k8s-ansible/k8s-pkgs/
 2. **没有或版本过低**：在 `WORK_DIR/k8s-ansible-venv` 创建 Python 虚拟环境，用包内 `ansible-pip-pkgs/` 离线安装：
 
 ```bash
-python3 -m venv k8s-ansible-venv
+python3 -m venv --without-pip k8s-ansible-venv
+PIP_WHL="$(find k8s-pkgs/ansible-pip-pkgs -maxdepth 1 -name 'pip-*-py3-none-any.whl' | head -1)"
+k8s-ansible-venv/bin/python "$PIP_WHL/pip" \
+  install --no-index --find-links=k8s-pkgs/ansible-pip-pkgs pip
 k8s-ansible-venv/bin/pip install --no-index \
   --find-links=k8s-pkgs/ansible-pip-pkgs ansible
 ```
+
+**为什么用 `--without-pip` + pip wheel 引导**：Ubuntu/Debian 控制机默认未装 `python3-venv`（ensurepip 缺失），直接 `python3 -m venv` 创建必失败，离线环境又无法补装。`--without-pip` 不依赖 ensurepip，pip 用包内自带的 pip wheel 引导（pip 官方 zipapp 执行方式），RedHat 与 Debian 控制机走同一条路径，**控制机只需预装 python3 本体，无需 python3-venv/python3-pip**。
 
 `--no-index` 禁用网络索引，`--find-links` 指向本地 wheel 目录；依赖解析全部由 pip 在本地完成，不产生系统级包冲突，ansible 命令位于虚拟环境 `bin/` 下。后续 playbook 通过脚本封装的入口自动指向该实例。手动方式部署时按同样步骤在控制机执行即可，不要把 `ansible-pip-pkgs/` 分发到 master/node。
 
@@ -474,9 +501,11 @@ pause_version: "3.10.2"  # 示例；以本次生成的 output/manifests/k8s-offl
 最后执行：
 
 ```bash
-ansible all -i inventory.ini -m ping
+ansible all -i inventory.ini -m ping -e ansible_become=false
+ansible all -i inventory.ini -b -m shell -a 'test "$(id -u)" -eq 0'
 ansible-playbook -i inventory.ini site.yml --syntax-check
 ansible-playbook -i inventory.ini site.yml
+# sudo 需要密码时，给提权检查命令和正式 playbook 加 --ask-become-pass（-K）
 ```
 
 ### 离线部署自愈与加固项（保证一次执行通过）
@@ -562,6 +591,8 @@ bash k8s-offline-deploy.sh --uninstall
 
 加速源优先级：**DaoCloud / gh-proxy（免费匿名，双保险）为主力，UCloud 为最终备选**（需要 AK/SK、目标仓库名配置，且仅支持 AMD64；ARM64 目标全程不可见）。
 
+### 6.1 容器镜像加速（向导中选择）
+
 `image-acceleration.yaml` 示例：
 
 ```yaml
@@ -593,13 +624,36 @@ DaoCloud 和 gh-proxy 不需要凭据。gh-proxy 的 `acceleration_domain` 固�
 
 真实 AK/SK 不得写入 YAML、Markdown、TSV 或提交 Git。
 
+### 6.2 GitHub 文件下载加速（自动，无需选择）
+
+安装包里的 containerd、runc、CNI、nerdctl、containerd.service 和插件 YAML 都托管在 GitHub（`github.com` / `raw.githubusercontent.com`），国内直连常年超时或中途停滞。**所有 GitHub 域名统一"先走 gh-proxy、失败再回退官方直连"**，不需要在向导里选择，下载时自动生效：
+
+| 场景 | 行为 |
+|---|---|
+| 首选 | `https://gh-proxy.org/<原始 GitHub 地址>`（前缀代理，实测支持 Range 断点续传） |
+| 加速源不可用 | 连续 3 轮零进展即换源，回退官方直连地址继续下载 |
+| 加速源返回 404 | 换官方直连再确认一次；两边都 404 才判定文件不存在 |
+| 加速源返回 HTML 错误页 | 判为源不可用（release 附件与 raw 文件正常只会是 `application/octet-stream` / `text/plain`），立即换源 |
+| 非 GitHub 域名 | `dl.k8s.io`、`pkgs.k8s.io`、`docs.tigera.io` 等不代理，保持原地址 |
+
+`.part` 断点文件在两个源之间共用：gh-proxy 与官方直连提供的是同一个文件，且两边都支持 Range，换源续传不会串数据。
+
+环境变量 `GH_PROXY_PREFIX` 可覆盖默认前缀 `https://gh-proxy.org/`；设为空字符串或 `off` 表示禁用加速（只用官方直连）：
+
+```bash
+# 换用其他前缀代理
+GH_PROXY_PREFIX=https://your-mirror.example.com/ go run k8s-offline-install.go
+# 完全禁用加速
+GH_PROXY_PREFIX=off go run k8s-offline-install.go
+```
+
 ## 7. 前置条件与验证
 
 - Go 1.21 或更高版本。
 - 本机 Docker 已启动。收集容器以本机原生架构运行，无需 qemu/跨平台模拟；任意架构机器可收集任意目标架构的离线包。
-- 能访问 GitHub、Kubernetes 仓库、所选系统软件源和镜像加速站。
+- 能访问 GitHub（或 gh-proxy 加速站）、Kubernetes 仓库、所选系统软件源和镜像加速站。
 - 磁盘空间需同时容纳下载文件、镜像 tar 和压缩包。
-- GitHub 大文件下载内置断点续传：下载中断后重新运行，从 `.part` 文件断点继续，不重头下载；已完成的文件自动跳过。慢速代理下以连续 120 秒无数据判定停滞并自动续传（最多 10 轮），无总时长限制。
+- GitHub 大文件下载内置断点续传：下载中断后重新运行，从 `.part` 文件断点继续，不重头下载；已完成的文件自动跳过。慢速代理下以连续 60 秒无数据判定停滞并自动续传（每个下载源最多 10 轮），无总时长限制。
 
 修改源码后可执行静态检查和运行验证：
 

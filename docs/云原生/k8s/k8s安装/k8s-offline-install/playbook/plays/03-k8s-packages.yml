@@ -262,12 +262,18 @@
       ansible.builtin.shell: |
         missing=""
         for p in kubelet kubeadm kubectl; do
-          dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $p"
+          status="$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)"
+          # 本 play 上方会执行 apt-mark hold，此时 Status 是 hold ok installed。
+          # install/hold 都是已安装；rc、半配置或未安装才判定缺失。
+          case "$status" in
+            "install ok installed"|"hold ok installed") ;;
+            *) missing="$missing $p" ;;
+          esac
         done
         if [ -n "$missing" ]; then
           echo "缺失包：$missing" >&2
           echo "排查：离线模式下三件套由 01 号 play 从 {{ download_dir }}/debs/*.deb 安装；" >&2
-          echo "      在节点手动执行 apt-get install -y --no-download --no-install-recommends {{ download_dir }}/debs/*.deb 观察输出" >&2
+          echo "      查看 01 号 play 的本地 DEB 安装错误；该任务禁用全部 APT 软件源，不会联网补齐依赖" >&2
           echo "      若因依赖缺失被跳过，说明离线包依赖闭包与节点已装版本不一致，需在联网收集机重新收集该目标系统的包" >&2
           exit 1
         fi

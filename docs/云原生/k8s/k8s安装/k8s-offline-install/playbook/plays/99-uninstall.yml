@@ -166,9 +166,10 @@
         elif command -v dpkg >/dev/null 2>&1; then
           pkgs=""
           for p in kubelet kubeadm kubectl kubernetes-cni cri-tools; do
-            if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then
-              pkgs="$pkgs $p"
-            fi
+            status="$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)"
+            case "$status" in
+              "install ok installed"|"hold ok installed") pkgs="$pkgs $p" ;;
+            esac
           done
           if [ -z "$pkgs" ]; then
             echo "没有已安装的 k8s 三件套包"
@@ -184,7 +185,10 @@
           # kubernetes-cni / cri-tools 留在系统里，/opt/cni 仍归 dpkg 所有。
           left=""
           for p in $pkgs; do
-            dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' && left="$left $p"
+            status="$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)"
+            case "$status" in
+              "install ok installed"|"hold ok installed") left="$left $p" ;;
+            esac
           done
           if [ -n "$left" ]; then
             echo "===== 卸载后仍残留的包：$left =====" >&2
@@ -489,9 +493,10 @@
           case "$name" in
             kubelet|kubeadm|kubectl|kubernetes-cni|cri-tools) continue ;;  # 99.5 已处理
           esac
-          if dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -q 'install ok installed'; then
-            pkgs="$pkgs $name"
-          fi
+          status="$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null || true)"
+          case "$status" in
+            "install ok installed"|"hold ok installed") pkgs="$pkgs $name" ;;
+          esac
         done
         if [ -z "$pkgs" ]; then
           echo "没有需要卸载的系统包"

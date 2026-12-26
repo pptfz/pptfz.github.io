@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
 # Kubernetes 完全离线部署入口：准备资源、安装 Ansible、检查配置并执行 playbook。
+# Ubuntu/Debian 的 sh 通常是 dash；即使用户执行 sh k8s-offline-deploy.sh，也先切换到 Bash。
+# 这段引导只使用 POSIX 语法，必须在任何 Bash 选项、数组和 [[ ... ]] 之前执行。
+if [ -z "${BASH_VERSION:-}" ]; then
+  if command -v bash >/dev/null 2>&1; then
+    exec bash "$0" "$@"
+  fi
+  printf '\n错误：本脚本需要 Bash，但当前系统未找到 bash。请安装 bash 后重试。\n' >&2
+  exit 1
+fi
 set -Eeuo pipefail
 shopt -s nullglob
 
 DEPLOY=false
 UNINSTALL=false
+ASK_BECOME_PASS=false
+# 需要密码的 sudo 统一由 -K/--ask-become-pass 开启；NOPASSWD 和 root 直连不传该参数。
+# 数组只附加到真正提权的 ad-hoc 命令与正式 playbook，不给 ping/语法检查增加无谓提示。
+ANSIBLE_BECOME_ARGS=()
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 WORK_DIR=""
 ARCHIVE_DIR=""
@@ -158,6 +171,13 @@ set_system_time() {
     return 1
   fi
   command -v sudo >/dev/null 2>&1 || return 1
+  # 先让 sudo 的密码提示直接显示在终端，再执行静默校时命令；否则后面的 >/dev/null
+  # 会把密码提示也吞掉。非交互场景禁止等待密码，只接受 NOPASSWD 或已缓存凭据。
+  if [[ -t 0 ]]; then
+    sudo -v || return 1
+  else
+    sudo -n true >/dev/null 2>&1 || return 1
+  fi
   if command -v timedatectl >/dev/null 2>&1; then
     sudo timedatectl set-ntp false >/dev/null 2>&1 || true
     sudo timedatectl set-time "$human" >/dev/null 2>&1 && return 0
@@ -235,7 +255,7 @@ check_node_clocks() {
   now="$(date +%s)"
   for attempt in 1 2; do
     bad_hosts=()
-    if ! out="$(run_ansible ansible all -i inventory.ini -m shell -a 'date +%s' -o 2>&1)"; then
+    if ! out="$(run_ansible ansible all -i inventory.ini -m shell -a 'date +%s' -e ansible_become=false -o 2>&1)"; then
       warn "采集节点时间失败，跳过时钟一致性检查：${out}"
       return
     fi
@@ -278,7 +298,7 @@ check_node_clocks() {
     target_human="$(date '+%Y-%m-%d %H:%M:%S')"
     limit="$(IFS=,; printf '%s' "${bad_hosts[*]}")"
     log "统一校正节点时间：${limit}"
-    if ! run_ansible ansible "$limit" -i inventory.ini -m shell -a "date -s '${target_human}'" -b 2>&1 | sed 's/^/    /'; then
+    if ! run_ansible ansible "$limit" -i inventory.ini -m shell -a "date -s '${target_human}'" -b "${ANSIBLE_BECOME_ARGS[@]}" 2>&1 | sed 's/^/    /'; then
       warn "自动校正失败（需要节点 root 权限或 become）。请手动在对应节点执行：date -s \"${target_human}\""
     fi
     sleep 1
@@ -298,6 +318,7 @@ usage() {
   bash k8s-offline-deploy.sh             准备资源、离线安装 Ansible、生成机器清单模板
   bash k8s-offline-deploy.sh --deploy    检查配置并执行 Ansible 部署
   bash k8s-offline-deploy.sh --uninstall 完全卸载：撤销部署做过的全部操作
+  bash k8s-offline-deploy.sh --deploy -K 普通用户 SSH + 需要密码的 sudo（交互询问提权密码）
   bash k8s-offline-deploy.sh -h          显示本帮助
 
 典型流程：
@@ -307,11 +328,13 @@ usage() {
      校验 SHA256 → 解压整合包（约 1-5 分钟）→ 离线安装 Ansible 到虚拟环境
      k8s-ansible-venv/ → 生成 inventory.ini 模板
   3. 编辑 inventory.ini：替换示例 IP 为实际节点 IP（10.x/192.168.x），
-     按实际节点增删行；root 免密 SSH 需提前打通
+     按实际节点增删行。生产环境推荐普通用户密钥 SSH + sudo，无需开放 root 远程登录；
+     在 [k8s_cluster:vars] 配置 ansible_user，NOPASSWD sudo 直接部署，密码 sudo 加 -K。
   4. 核对 group_vars/all.yml：offline_mode: true 及组件版本
   5. 正式部署：bash k8s-offline-deploy.sh --deploy
-     SSH 连通性检查 → playbook 语法检查 → 执行 ansible-playbook
-  6. 部署完成后在 master 节点执行 kubectl get nodes -o wide 验证
+     SSH 连通性检查 → root/sudo 提权检查 → playbook 语法检查 → 执行 ansible-playbook
+  6. 部署完成后在 master 节点执行：
+     sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide
 
 完全卸载（不恢复虚拟机快照的前提下重新验证一次完整安装）：
   bash k8s-offline-deploy.sh --uninstall
@@ -345,6 +368,11 @@ usage() {
   K8S_OFFLINE_SKIP_TIME_SYNC=1     跳过时钟校正与节点时钟一致性检查（不建议）
   K8S_OFFLINE_CLOCK_TOLERANCE=秒   时钟允许偏差，默认 60
 
+提权说明：
+  所有安装/卸载 play 均已启用 become，默认通过 sudo 切换到 root。
+  普通用户 NOPASSWD sudo 或 root 直连无需额外参数；sudo 需要密码时加 -K。
+  -K 只处理节点 sudo 密码，不代替 SSH 认证；生产环境仍推荐使用 SSH 密钥。
+
 离线时钟说明：
   内网机器没有 NTP，本脚本以离线包自身时间戳为参考校正控制机时间，
   并在 --deploy 前统一各节点时间；偏差过大会导致 kubeadm 证书异常。
@@ -365,6 +393,7 @@ while (($#)); do
   case "$1" in
     --deploy) DEPLOY=true ;;
     --uninstall) UNINSTALL=true ;;
+    -K|--ask-become-pass) ASK_BECOME_PASS=true; ANSIBLE_BECOME_ARGS=(--ask-become-pass) ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "不支持参数：$1" ;;
   esac
@@ -665,6 +694,10 @@ extract_resources() {
         die "已保留 ${RESOURCE_DIR}，但它不是有效资源目录"
       grep -Fqx "kubernetes_version: $K8S_VERSION" "$RESOURCE_DIR/offline-packages.yaml" || \
         die "已保留旧资源，但其版本与本次压缩包不一致；请重新执行并选择 y 覆盖"
+      grep -Fqx "target: $PACKAGE_TARGET" "$RESOURCE_DIR/offline-packages.yaml" || \
+        die "已保留旧资源，但其目标系统与本次压缩包（$PACKAGE_TARGET）不一致；请重新执行并选择 y 覆盖"
+      grep -Fqx "arch: $PACKAGE_ARCH" "$RESOURCE_DIR/offline-packages.yaml" || \
+        die "已保留旧资源，但其架构与本次压缩包（$PACKAGE_ARCH）不一致；请重新执行并选择 y 覆盖"
       validate_resources "$RESOURCE_DIR"
       log "已保留现有资源目录：$RESOURCE_DIR"
       return
@@ -754,7 +787,24 @@ ensure_ansible_command() {
   python3 -m venv --help >/dev/null 2>&1 || die "python3 缺少 venv 模块（RHEL 需 python3-devel 所在组件或系统提供 python3-venv 能力）"
 
   log "在虚拟环境中离线安装 Ansible（不污染系统 Python）"
-  [[ -d "$ANSIBLE_VENV" ]] || python3 -m venv "$ANSIBLE_VENV" || die "创建虚拟环境失败：$ANSIBLE_VENV"
+  # venv 创建用 --without-pip：不依赖 ensurepip——Ubuntu/Debian 控制机默认未装
+  # python3-venv，直接 python3 -m venv 必失败（实测：--help 检查通过、创建时才炸），
+  # 离线环境又无法补装 python3-venv。pip 改用安装包内的 pip wheel 引导，
+  # RedHat 与 Debian 控制机走同一条路径。
+  if [[ ! -d "$ANSIBLE_VENV" ]]; then
+    python3 -m venv --without-pip "$ANSIBLE_VENV" || die "创建虚拟环境失败：$ANSIBLE_VENV"
+  fi
+  # venv 内无 pip 时用 wheel 引导（pip 官方支持的 zipapp 执行方式：python pip.whl/pip）
+  if ! "$ANSIBLE_VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+    local pip_whl
+    pip_whl="$(find "$wheel_dir" -maxdepth 1 -name 'pip-*-py3-none-any.whl' | head -1)"
+    [[ -n "$pip_whl" ]] || die "${wheel_dir} 缺少 pip wheel（旧版收集包？），请用新版收集工具重新生成"
+    if ! "$ANSIBLE_VENV/bin/python" "$pip_whl/pip" install --no-index --find-links="$wheel_dir" pip \
+        > "$ANSIBLE_VENV/pip-bootstrap.log" 2>&1; then
+      tail -20 "$ANSIBLE_VENV/pip-bootstrap.log" >&2 || true
+      die "venv 内引导 pip 失败（完整日志：$ANSIBLE_VENV/pip-bootstrap.log）"
+    fi
+  fi
   # 输出重定向到日志文件：pip 升级提示等噪音不刷屏，失败时才展示细节
   if ! "$ANSIBLE_VENV/bin/pip" install --no-index --find-links="$wheel_dir" ansible \
       > "$ANSIBLE_VENV/pip-install.log" 2>&1; then
@@ -774,6 +824,35 @@ run_ansible() {
   else
     "$@"
   fi
+}
+
+# check_remote_privileges 在修改任何节点前验证所有主机都能取得 root 权限。
+# 普通用户 SSH 并不等于可部署：sudoers 缺失、sudo 要密码或 requiretty 都要在这里明确暴露，
+# 避免跑到容器运行时/kubeadm 阶段才留下半配置节点。root 直连同样适用（become 到 root 幂等）。
+check_remote_privileges() {
+  log "检查所有节点的 root/sudo 提权能力"
+  local out="" rc=0
+  if [[ "$ASK_BECOME_PASS" == true ]]; then
+    # 不能放进命令替换：否则会吞掉 BECOME password 提示，用户看不到该输入什么。
+    run_ansible ansible all -i inventory.ini -b -m shell \
+      -a 'test "$(id -u)" -eq 0' -o "${ANSIBLE_BECOME_ARGS[@]}" || rc=$?
+  else
+    out="$(run_ansible ansible all -i inventory.ini -b -m shell \
+      -a 'test "$(id -u)" -eq 0' -o 2>&1)" || rc=$?
+  fi
+  if ((rc == 0)); then
+    log "所有节点均已能通过 root 或 sudo 提权"
+    return
+  fi
+
+  printf '%s\n' "$out" >&2
+  if [[ "$ASK_BECOME_PASS" == true ]]; then
+    die "节点 sudo 提权失败。请确认 ansible_user 正确、该账号在 sudoers 中有权限、密码正确；若 sudoers 配置了 requiretty 或限定命令，也需允许 Ansible 提权"
+  fi
+  if grep -Eqi 'Missing sudo password|a password is required|password is required|sudo:.*password|没有密码|需要密码' <<<"$out"; then
+    die "节点 sudo 需要密码。请重新执行：bash $(basename -- "${BASH_SOURCE[0]}") $([[ "$UNINSTALL" == true ]] && printf '%s' '--uninstall' || printf '%s' '--deploy') --ask-become-pass；或为部署账号配置 NOPASSWD sudo"
+  fi
+  die "节点提权失败。生产环境请在 inventory.ini 的 [k8s_cluster:vars] 中设置普通 SSH 用户 ansible_user，并确保该用户可通过 sudo 获得 root 权限；也可以继续使用 root 密钥直连。请根据上方 Ansible 输出修正 sudoers/账号配置"
 }
 
 install_ansible() {
@@ -815,10 +894,17 @@ k8s-node02 ansible_host=192.168.10.12
 k8s_master
 k8s_nodes
 
-# 非 root SSH 用户或自定义密钥时，取消注释并修改：
+# 生产推荐：普通用户密钥 SSH + sudo，不需要开放 root 远程登录。
+# 默认使用控制机当前用户名连接；节点用户名不同或需指定密钥时，取消注释并修改：
 # [k8s_cluster:vars]
-# ansible_user=root
-# ansible_ssh_private_key_file=~/.ssh/id_rsa
+# ansible_user=ops
+# ansible_become_method=sudo
+# ansible_become_user=root
+# ansible_ssh_private_key_file=~/.ssh/id_ed25519
+#
+# NOPASSWD sudo：bash k8s-offline-deploy.sh --deploy
+# 密码 sudo：   bash k8s-offline-deploy.sh --deploy --ask-become-pass
+# 不要把 sudo 密码明文写入 inventory.ini。
 EOF
   log "已生成机器清单模板：$WORK_DIR/inventory.ini"
 }
@@ -942,15 +1028,17 @@ ${BOLD}════════════════════════�
 
   【1】编辑机器清单（把示例 IP 换成你真实节点的 IP）：
       vim $WORK_DIR/inventory.ini
-      只需要改 ansible_host= 后面的 IP，按实际节点数增删行。
+      按实际节点数增删行。生产环境用普通用户 SSH 时，同时设置
+      [k8s_cluster:vars] 的 ansible_user；无需开放 root 远程登录。
 
-  【2】正式部署（改完 IP 后执行）：
+  【2】正式部署（改完 IP/SSH 用户后执行）：
       bash $(basename -- "${BASH_SOURCE[0]}") --deploy
-      会先检查 SSH 连通性和 playbook 语法，通过后开始安装。
+      若节点 sudo 需要密码： bash $(basename -- "${BASH_SOURCE[0]}") --deploy -K
+      会先检查 SSH、root/sudo 提权和 playbook 语法，通过后开始安装。
 
-  部署完成后在 master 节点执行：
-      kubectl get nodes -o wide
-      kubectl get pods -A
+  部署完成后在 master 节点执行（普通用户用 sudo，root 可省略 sudo）：
+      sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide
+      sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get pods -A
 ${BOLD}═══════════════════════════════════════════════════════════════════${RESET}
 EOF
 }
@@ -979,6 +1067,16 @@ resume_deploy_fast_path() {
   [[ "$archive_name" =~ v?([0-9]+\.[0-9]+\.[0-9]+) ]] || return 1
   local bundle_ver="v${BASH_REMATCH[1]}"
   grep -Fqx "kubernetes_version: $bundle_ver" "$pkgs_dir/offline-packages.yaml" || return 1
+  # 目标系统与架构也必须一致：同版本换系统（rocky→ubuntu）或换架构时，
+  # 只核对版本会静默复用旧资源（rpms 当 debs 用），必须回退完整流程重新核对。
+  local res_target res_arch
+  res_target="$(awk -F': ' '/^target:/{print $2; exit}' "$pkgs_dir/offline-packages.yaml")"
+  res_arch="$(awk -F': ' '/^arch:/{print $2; exit}' "$pkgs_dir/offline-packages.yaml")"
+  if [[ "$archive_name" =~ ^k8s-offline-bundle-[0-9]+\.[0-9]+\.[0-9]+-(.+)-(amd64|arm64)\.tar\.gz$ ]]; then
+    [[ "${BASH_REMATCH[1]}" == "$res_target" && "${BASH_REMATCH[2]}" == "$res_arch" ]] || return 1
+  elif [[ "$archive_name" =~ ^k8s-offline-packages-(.+)-v[0-9]+\.[0-9]+\.[0-9]+-linux-(amd64|arm64)\.tar\.gz$ ]]; then
+    [[ "${BASH_REMATCH[1]}" == "$res_target" && "${BASH_REMATCH[2]}" == "$res_arch" ]] || return 1
+  fi
   [[ -f "$WORK_DIR/inventory.ini" ]] || return 1
   # playbook 允许以 bundle 解压出的子目录形式存在（快速路径内就地同步更新）
   local item
@@ -1070,14 +1168,15 @@ if [[ "$UNINSTALL" == true ]]; then
     die "缺少 ${WORK_DIR}/inventory.ini。卸载需要用它定位节点；请把部署时用的 inventory.ini 放回部署目录（不要用模板，模板里的 IP 是示例值）"
   cd -- "$WORK_DIR"
   log "检查控制机到所有节点的 SSH/Ansible 连通性"
-  run_ansible ansible all -i inventory.ini -m ping
+  run_ansible ansible all -i inventory.ini -m ping -e ansible_become=false
+  check_remote_privileges
   log "检查卸载 playbook 语法"
   run_ansible ansible-playbook -i inventory.ini uninstall.yml --syntax-check
   warn "即将完全卸载：移除 k8s 三件套、containerd、runc、nerdctl、buildkit、CNI 插件及其全部数据目录"
   warn "并还原 /etc/hosts、/etc/fstab 的 swap 行、SELinux 配置、内核模块与 sysctl 配置、/root/.kube、/root/.bashrc 里的 kubectl 补全块"
   warn "该操作不可逆。主机名与系统时间无法撤销；SELinux 配置写回后需重启节点才彻底生效"
   log "开始执行完全卸载"
-  run_ansible ansible-playbook -i inventory.ini uninstall.yml
+  run_ansible ansible-playbook -i inventory.ini uninstall.yml "${ANSIBLE_BECOME_ARGS[@]}"
   log "卸载 playbook 执行完成。请查看上方各节点的「卸载后现状」与「残留检查」结论；PLAY RECAP 中 failed 的节点表示仍有残留项未清干净"
   exit 0
 fi
@@ -1085,10 +1184,11 @@ fi
 check_group_vars
 cd -- "$WORK_DIR"
 log "检查控制机到所有节点的 SSH/Ansible 连通性"
-run_ansible ansible all -i inventory.ini -m ping
+run_ansible ansible all -i inventory.ini -m ping -e ansible_become=false
+check_remote_privileges
 check_node_clocks
 log "检查 playbook 语法"
 run_ansible ansible-playbook -i inventory.ini site.yml --syntax-check
 log "开始执行 Kubernetes 完全离线部署"
-run_ansible ansible-playbook -i inventory.ini site.yml
-log "Ansible playbook 执行完成。请在 master 上执行 kubectl get nodes -o wide 和 kubectl get pods -A 检查集群"
+run_ansible ansible-playbook -i inventory.ini site.yml "${ANSIBLE_BECOME_ARGS[@]}"
+log "Ansible playbook 执行完成。请在 master 上执行 kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide 和 kubectl --kubeconfig /etc/kubernetes/admin.conf get pods -A 检查集群（普通 sudo 用户在命令前加 sudo）"

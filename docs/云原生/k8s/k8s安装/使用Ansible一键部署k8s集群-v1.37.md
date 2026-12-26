@@ -39,17 +39,21 @@ k8s-ansible/
 ### 1.2 执行
 
 ```bash
-# 前提：三台机器已配置 SSH 免密登录，执行用户有 sudo/root 权限
+# 前提：控制机可用 SSH 密钥登录三台机器；普通用户需有 sudo 权限，无需开放 root 远程登录
 cd k8s-ansible/
 
 # 1. 修改 inventory.ini 中的节点 IP（10.0.0.10/11/12 换成你的）
+#    普通用户在 [k8s_cluster:vars] 设置 ansible_user=实际用户、
+#    ansible_become_method=sudo、ansible_become_user=root（各 play 已声明 become: true）
 # 2. 按需修改 group_vars/all.yml（版本、网段、镜像仓库）
 
 # 语法检查（不实际连接节点）
 ansible-playbook -i inventory.ini site.yml --syntax-check
 
-# 正式安装
+# 正式安装（NOPASSWD sudo 或 root 直连）
 ansible-playbook -i inventory.ini site.yml
+# sudo 需要密码时：
+# ansible-playbook -i inventory.ini site.yml --ask-become-pass
 ```
 
 :::caution 变量与手工笔记一一对应  
@@ -80,7 +84,11 @@ ansible all -i inventory.ini -m ping
 cat > ansible.cfg << 'EOF'
 [defaults]
 host_key_checking = False
-EOF
+
+[privilege_escalation]
+# 各 play 已声明 become: true；这里只明确提权方式，不全局强制 become
+become_method = sudo
+become_user = root
 ```
 
 也可以只对单次执行临时生效（不改任何文件）：
@@ -129,10 +137,13 @@ k8s-node02 ansible_host=10.0.0.12
 k8s_master
 k8s_nodes
 
-# 也可按需加连接参数，例如：
+# 生产推荐：普通用户密钥 SSH + sudo，无需开放 root 远程登录；按需取消注释：
 # [k8s_cluster:vars]
-# ansible_user=root
-# ansible_ssh_private_key_file=~/.ssh/id_rsa
+# ansible_user=ops
+# ansible_become_method=sudo
+# ansible_become_user=root
+# ansible_ssh_private_key_file=~/.ssh/id_ed25519
+# sudo 需要密码时，正式 ansible-playbook 命令加 --ask-become-pass（-K）
 EOF
 ```
 
@@ -1224,7 +1235,11 @@ inventory = ./inventory.ini
 # 关闭主机密钥检查：首次连接自动接受，不再询问 yes
 # 仅建议实验/内网环境使用；生产环境请用 ssh-keyscan 预先登记密钥
 host_key_checking = False
-EOF
+
+[privilege_escalation]
+# 各 play 已声明 become: true；这里只明确提权方式，不全局强制 become
+become_method = sudo
+become_user = root
 ```
 
 :::tip 更稳妥的变体  
@@ -1294,10 +1309,13 @@ k8s-node02 ansible_host=10.0.0.12
 k8s_master
 k8s_nodes
 
-# 也可按需加连接参数，例如：
+# 生产推荐：普通用户密钥 SSH + sudo，无需开放 root 远程登录；按需取消注释：
 # [k8s_cluster:vars]
-# ansible_user=root
-# ansible_ssh_private_key_file=~/.ssh/id_rsa
+# ansible_user=ops
+# ansible_become_method=sudo
+# ansible_become_user=root
+# ansible_ssh_private_key_file=~/.ssh/id_ed25519
+# sudo 需要密码时，正式 ansible-playbook 命令加 --ask-become-pass（-K）
 EOF
 
 cat > group_vars/all.yml <<'EOF'
@@ -2299,7 +2317,11 @@ inventory = ./inventory.ini
 # 关闭主机密钥检查：首次连接自动接受，不再询问 yes
 # 仅建议实验/内网环境使用；生产环境请用 ssh-keyscan 预先登记密钥
 host_key_checking = False
-EOF
+
+[privilege_escalation]
+# 各 play 已声明 become: true；这里只明确提权方式，不全局强制 become
+become_method = sudo
+become_user = root
 
 echo "===== 全部文件已生成 ====="
 ls -l inventory.ini group_vars/all.yml site.yml ansible.cfg plays/

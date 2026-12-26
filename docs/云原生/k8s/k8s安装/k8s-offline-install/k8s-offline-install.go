@@ -35,6 +35,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,6 +45,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -397,16 +399,96 @@ var pluginRegistry = []Plugin{
 	calicoPlugin{},
 }
 
+// ==================== GitHub 加速（gh-proxy 优先，直连兜底）====================
+// 国内直连 GitHub 下载 release 附件/raw 文件常年超时或中途停滞（实测 raw.githubusercontent.com
+// 直连 25 秒无响应、containerd 30MB 附件连续 60 秒无数据）。gh-proxy 是前缀代理：
+// 只需在原始地址前拼 https://gh-proxy.org/，实测：
+//   - release 附件支持 Range 断点续传（返回 206 + content-range + accept-ranges: bytes）
+//   - raw.githubusercontent.com 与 api.github.com 同样可代理
+//   - 文件不存在时透传 404（不会被代理"假装成功"）
+//
+// 因此所有 GitHub 域名统一"先走 gh-proxy、失败再回退直连"，
+// 非 GitHub 域名（dl.k8s.io / pkgs.k8s.io / docs.tigera.io 等）不代理，保持原地址。
+//
+// 环境变量 GH_PROXY_PREFIX 可覆盖默认前缀；设为空字符串或 off 表示禁用加速（只用直连）。
+const defaultGHProxyPrefix = "https://gh-proxy.org/"
+
+// isGitHubHost 判断域名是否属于需要加速的 GitHub 系域名
+func isGitHubHost(host string) bool {
+	host = strings.ToLower(host)
+	switch host {
+	case "github.com", "www.github.com", "api.github.com",
+		"raw.githubusercontent.com", "objects.githubusercontent.com",
+		"codeload.github.com":
+		return true
+	}
+	return strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+// ghProxyPrefix 返回当前生效的加速前缀；第二个返回值表示加速是否启用
+func ghProxyPrefix() (string, bool) {
+	prefix, ok := os.LookupEnv("GH_PROXY_PREFIX")
+	if !ok {
+		return defaultGHProxyPrefix, true
+	}
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" || strings.EqualFold(prefix, "off") {
+		return "", false
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefix, true
+}
+
+// ghProxyCandidates 返回按优先级排列的候选下载地址：
+// GitHub 域名 → [加速地址, 官方直连]；其他域名 → [原地址]。
+// 已带加速前缀的地址原样返回，避免重复拼接。
+func ghProxyCandidates(rawURL string) []string {
+	u, err := url.Parse(rawURL)
+	if err != nil || !isGitHubHost(u.Hostname()) {
+		return []string{rawURL}
+	}
+	prefix, enabled := ghProxyPrefix()
+	if !enabled || strings.HasPrefix(rawURL, prefix) {
+		return []string{rawURL}
+	}
+	return []string{prefix + rawURL, rawURL}
+}
+
+// candidateLabel 候选地址的简短说明（用于日志）
+func candidateLabel(candidate, rawURL string) string {
+	if candidate == rawURL {
+		return "官方直连"
+	}
+	return "gh-proxy 加速"
+}
+
 // ==================== HTTP 工具（带重试，适配不稳定网络）====================
-func httpGet(url string, timeout time.Duration, maxAttempts int) ([]byte, error) {
+// httpGet 按候选地址依次尝试（GitHub 域名先走 gh-proxy 再回退直连），
+// 单个候选内部仍按 maxAttempts 重试；404 在单个候选内不重试（明确的"不存在"），
+// 但会继续尝试下一个候选——避免代理未同步新版本时把真实存在的文件误判为不存在。
+func httpGet(rawURL string, timeout time.Duration, maxAttempts int) ([]byte, error) {
+	var lastErr error
+	for _, candidate := range ghProxyCandidates(rawURL) {
+		body, err := httpGetOnce(candidate, timeout, maxAttempts)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func httpGetOnce(candidate string, timeout time.Duration, maxAttempts int) ([]byte, error) {
 	var lastErr error
 	client := &http.Client{Timeout: timeout}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
-			fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf(">>> 请求重试（第 %d/%d 次）：%s", attempt, maxAttempts, url)))
+			fmt.Fprintf(os.Stderr, "%s\n", cErr(cYel, fmt.Sprintf(">>> 请求重试（第 %d/%d 次）：%s", attempt, maxAttempts, candidate)))
 			time.Sleep(2 * time.Second)
 		}
-		resp, err := client.Get(url)
+		resp, err := client.Get(candidate)
 		if err != nil {
 			lastErr = err
 			continue
@@ -571,14 +653,22 @@ func ghLatestRelease(repo string) (string, error) {
 
 	// 兜底：HEAD 请求 releases/latest，GitHub 返回 302 且 Location 带 tag 页地址。
 	// 用 ErrUseLastResponse 阻止 client 自动跟随重定向（跟随了就拿不到 Location）
+	// 按候选地址依次尝试：gh-proxy 对 releases/latest 只做 301 跳转（Location 不含 /tag/），
+	// 解析失败会自动落到官方直连候选，两条路径互为兜底。
 	client := &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err2 := client.Head("https://github.com/" + repo + "/releases/latest")
-	if err2 == nil {
+	rawLatest := "https://github.com/" + repo + "/releases/latest"
+	var err2 error
+	for _, candidate := range ghProxyCandidates(rawLatest) {
+		resp, e := client.Head(candidate)
+		if e != nil {
+			err2 = e
+			continue
+		}
 		resp.Body.Close()
 		// Location 形如 https://github.com/projectcalico/calico/releases/tag/v3.33.1
 		loc := resp.Header.Get("Location")
@@ -1404,6 +1494,11 @@ func printOfflinePackagePlan(plan *OfflinePackagePlan) {
 // stallWatchdog 包装 resp.Body：一旦 readStall 秒内无新数据即主动中断读取。
 // 配合 http.Client{Timeout: 0}（无总超时）实现「慢可以，停死不行」——
 // 慢速代理（实测 ~10KB/s）下大文件总时长不可预估，总超时必然误杀。
+//
+// 关键实现点：timer 触发时必须 Close 底层 body——只 close 标记 channel
+// 无法中断已经阻塞在 body.Read() 里的 goroutine（旧版正是这个 bug，
+// 停滞检测形同虚设，代理挂死后进程永久卡死）。http response body
+// 被 Close 后，阻塞中的 Read 会立即返回错误；Close 幂等，多次调用安全。
 type stallWatchdog struct {
 	body     io.ReadCloser
 	interval time.Duration
@@ -1414,7 +1509,10 @@ type stallWatchdog struct {
 
 func newStallWatchdog(body io.ReadCloser, readStall time.Duration) *stallWatchdog {
 	w := &stallWatchdog{body: body, interval: 500 * time.Millisecond, stall: readStall, stopped: make(chan struct{})}
-	w.timer = time.AfterFunc(w.stall, func() { close(w.stopped) })
+	w.timer = time.AfterFunc(w.stall, func() {
+		close(w.stopped)
+		body.Close() // 真中断：让阻塞中的 Read 立即返回错误
+	})
 	return w
 }
 
@@ -1445,6 +1543,74 @@ func (w *stallWatchdog) stalled() bool {
 	}
 }
 
+// ==================== 下载进度显示 ====================
+
+// downloadStallTimeout 连续无数据判定停滞的阈值。
+// 正常下载（即使慢速）数据是持续到达的，60 秒一个字节没来基本就是代理挂死。
+const downloadStallTimeout = 60 * time.Second
+
+// progressCounter 是 io.Writer 包装：只计数不做事，配合 io.MultiWriter 用。
+type progressCounter struct{ n int64 }
+
+func (c *progressCounter) Write(p []byte) (int, error) {
+	atomic.AddInt64(&c.n, int64(len(p)))
+	return len(p), nil
+}
+
+// humanSize 字节数人性化（B/KB/MB/GB）
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f%cB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// startProgressReporter 启动后台进度打印：每 2 秒用 \r 刷新同一行，
+// 显示「已下载/总量（百分比，速度）」；总量未知时只显示已下载和速度。
+// 停滞时速度显示 0B/s，一眼可辨。返回停止函数（下载结束必须调用）。
+// base=续传起点字节数；total=文件总大小（<0 表示未知）。
+func startProgressReporter(counter *progressCounter, base, total int64) (stop func()) {
+	done := make(chan struct{})
+	printed := &atomic.Bool{}
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		prev := base
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				cur := base + atomic.LoadInt64(&counter.n)
+				speed := float64(cur-prev) / 2
+				prev = cur
+				printed.Store(true)
+				if total > 0 {
+					pct := float64(cur) / float64(total) * 100
+					if pct > 100 {
+						pct = 100
+					}
+					fmt.Printf("\r    下载中 %s / %s（%.1f%%，%s/s）   ", humanSize(cur), humanSize(total), pct, humanSize(int64(speed)))
+				} else {
+					fmt.Printf("\r    下载中 %s（%s/s）   ", humanSize(cur), humanSize(int64(speed)))
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		if printed.Load() {
+			fmt.Println() // 进度行收尾换行，避免后续输出叠在进度行上
+		}
+	}
+}
+
 func downloadFileToPath(rawURL, destination string) error {
 	// 三个实测结论（本地代理坑）：
 	// 1. 自定义 Transport 不会自动读 http_proxy/https_proxy 环境变量，必须显式
@@ -1453,7 +1619,13 @@ func downloadFileToPath(rawURL, destination string) error {
 	// 3. 慢速代理下大文件总时长不可预估，Client.Timeout 会误杀慢下载：
 	//    改用 stallWatchdog（连续 stall 秒无数据才判失败）+ Range 断点续传
 	client := &http.Client{Timeout: 0, Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: http.ProxyFromEnvironment,
+		// 建连和 TLS 握手也可能随代理挂死，必须显式超时（OS 默认 TCP 超时要几分钟）
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
 		ForceAttemptHTTP2:     false,
 		ResponseHeaderTimeout: 90 * time.Second,
 	}}
@@ -1463,103 +1635,189 @@ func downloadFileToPath(rawURL, destination string) error {
 		fmt.Printf("    已存在，跳过（%d 字节）\n", info.Size())
 		return nil
 	}
-	// 断点续传：上一次失败留下的 .part 不清空，从已有字节数继续
+	// 断点续传：上一次失败留下的 .part 不清空，从已有字节数继续。
+	// 候选地址之间共用同一个 .part：gh-proxy 与官方直连提供的是同一个文件，
+	// 且两边都支持 Range（实测均返回 206 + content-range），换源续传不会串数据。
 	var offset int64
 	if info, err := os.Stat(part); err == nil && info.Size() > 0 {
 		offset = info.Size()
 	}
-	var lastErr error
 	const maxAttempts = 10
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if attempt > 1 {
-			fmt.Printf("    重试 %d/%d（已下载 %d 字节，续传）...\n", attempt, maxAttempts, offset)
-			time.Sleep(2 * time.Second)
+	// 加速源连续失败且一个字节都没推进时，不必把 10 轮全耗完才回退：
+	// 连续 noProgressLimit 轮零进展就换下一个候选，把时间留给官方直连。
+	const noProgressLimit = 3
+	candidates := ghProxyCandidates(rawURL)
+	var lastErr error
+	for ci, candidate := range candidates {
+		if candidate != rawURL {
+			fmt.Printf("    下载源：%s（%s）\n", candidateLabel(candidate, rawURL), candidate)
+		} else if ci > 0 {
+			fmt.Printf("    回退到%s：%s\n", candidateLabel(candidate, rawURL), candidate)
 		}
-		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", "k8s-offline-install/1.0")
-		if offset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		// 服务器对续传请求的合法响应只有 206（继续）或 200（不支持 Range，重来）
-		if resp.StatusCode == http.StatusOK && offset > 0 {
-			// 服务器忽略了 Range，本次响应是完整文件：丢弃续传起点
-			offset = 0
-		}
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			if resp.StatusCode == http.StatusNotFound {
-				return lastErr
+		// 404 / HTML 错误页属于"这个源不可用"，不在本候选内重试，直接换下一个候选
+		switchSource := false
+		noProgress := 0
+		lastAttemptStart := offset
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			if attempt > 1 {
+				if offset > lastAttemptStart {
+					noProgress = 0
+				} else {
+					noProgress++
+				}
+				// 只在还有下一个候选时才提前换源：最后一个候选（官方直连）仍按 10 轮跑满
+				if noProgress >= noProgressLimit && ci < len(candidates)-1 {
+					fmt.Printf("    连续 %d 轮无进展，%s不可用，换下一个下载源...\n", noProgress, candidateLabel(candidate, rawURL))
+					break
+				}
+				reason := ""
+				if lastErr != nil {
+					reason = fmt.Sprintf("，上次失败：%v", lastErr)
+				}
+				fmt.Printf("    重试 %d/%d（已下载 %s，续传%s）...\n", attempt, maxAttempts, humanSize(offset), reason)
+				time.Sleep(2 * time.Second)
 			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-			resp.Body.Close()
-			return err
-		}
-		// 续传时追加写；从零下载时截断写
-		flags := os.O_CREATE | os.O_WRONLY
-		if offset > 0 {
-			flags |= os.O_APPEND
-		} else {
-			flags |= os.O_TRUNC
-		}
-		out, err := os.OpenFile(part, flags, 0o644)
-		if err != nil {
-			resp.Body.Close()
-			return err
-		}
-		watchdog := newStallWatchdog(resp.Body, 120*time.Second)
-		_, copyErr := io.Copy(out, watchdog)
-		closeErr := out.Close()
-		watchdog.Close()
-		if copyErr != nil || closeErr != nil {
-			// 记录已落盘字节数供下一轮续传
-			if info, statErr := os.Stat(part); statErr == nil {
-				offset = info.Size()
+			lastAttemptStart = offset
+			req, err := http.NewRequest(http.MethodGet, candidate, nil)
+			if err != nil {
+				return err
 			}
-			if watchdog.stalled() {
-				lastErr = fmt.Errorf("连续 120 秒无数据（代理停滞）")
-			} else if copyErr != nil {
-				lastErr = copyErr
-			} else {
-				lastErr = closeErr
+			req.Header.Set("User-Agent", "k8s-offline-install/1.0")
+			if offset > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 			}
-			continue
-		}
-		// 校验完整性：Content-Length 已知时核对字节数
-		if expected := resp.ContentLength; expected >= 0 {
-			var got int64
-			if info, statErr := os.Stat(part); statErr == nil {
-				got = info.Size()
+			// 建连/等响应阶段也给反馈：经代理连 GitHub 可能要几十秒，
+			// 完全静默会让人以为又卡死了（进度显示只在开始传数据后才有）
+			waitDone := make(chan struct{})
+			waitExited := make(chan struct{})
+			waitPrinted := &atomic.Bool{}
+			go func() {
+				defer close(waitExited)
+				waitStart := time.Now()
+				ticker := time.NewTicker(2 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-waitDone:
+						return
+					case <-ticker.C:
+						waitPrinted.Store(true)
+						fmt.Printf("\r    等待服务器响应（已等待 %ds，经代理连接可能较慢）...   ", int(time.Since(waitStart).Seconds()))
+					}
+				}
+			}()
+			resp, err := client.Do(req)
+			close(waitDone)
+			<-waitExited
+			if waitPrinted.Load() {
+				fmt.Println()
 			}
-			want := expected
-			if resp.StatusCode == http.StatusPartialContent {
-				want = expected + offsetAtAttemptStart(offset, resp)
-			}
-			if want > 0 && got != want {
-				offset = got
-				lastErr = fmt.Errorf("大小不符：期望 %d，实际 %d", want, got)
+			if err != nil {
+				lastErr = err
 				continue
 			}
+			// 服务器对续传请求的合法响应只有 206（继续）或 200（不支持 Range，重来）
+			if resp.StatusCode == http.StatusOK && offset > 0 {
+				// 服务器忽略了 Range，本次响应是完整文件：丢弃续传起点
+				offset = 0
+			}
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if resp.StatusCode == http.StatusNotFound {
+					// 明确的"不存在"：换下一个候选再确认一次；已是最后一个候选则直接失败
+					switchSource = true
+					break
+				}
+				continue
+			}
+			// 代理限流/维护时可能返回 200 + HTML 错误页：release 附件与 raw 文件
+			// 正常只会是 application/octet-stream 或 text/plain，出现 text/html 一律判为源不可用
+			if ct := resp.Header.Get("Content-Type"); strings.Contains(strings.ToLower(ct), "text/html") {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("响应为 HTML 页面而非文件（Content-Type: %s），疑似代理错误页", ct)
+				switchSource = true
+				break
+			}
+			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+				resp.Body.Close()
+				return err
+			}
+			// 续传时追加写；从零下载时截断写
+			flags := os.O_CREATE | os.O_WRONLY
+			if offset > 0 {
+				flags |= os.O_APPEND
+			} else {
+				flags |= os.O_TRUNC
+			}
+			out, err := os.OpenFile(part, flags, 0o644)
+			if err != nil {
+				resp.Body.Close()
+				return err
+			}
+			// 进度统计：base=续传起点，total=文件总大小（ContentLength 未知时为 -1）
+			counter := &progressCounter{}
+			total := resp.ContentLength
+			if resp.StatusCode == http.StatusPartialContent && total >= 0 {
+				total += offset // 206 的 Content-Length 是剩余字节数，加回起点才是总大小
+			}
+			stopProgress := startProgressReporter(counter, offset, total)
+			watchdog := newStallWatchdog(resp.Body, downloadStallTimeout)
+			_, copyErr := io.Copy(io.MultiWriter(out, counter), watchdog)
+			stopProgress()
+			closeErr := out.Close()
+			watchdog.Close()
+			if copyErr != nil || closeErr != nil {
+				// 记录已落盘字节数供下一轮续传
+				if info, statErr := os.Stat(part); statErr == nil {
+					offset = info.Size()
+				}
+				if watchdog.stalled() {
+					lastErr = fmt.Errorf("连续 %d 秒无数据（代理停滞，已主动中断）", int(downloadStallTimeout.Seconds()))
+				} else if copyErr != nil {
+					lastErr = copyErr
+				} else {
+					lastErr = closeErr
+				}
+				continue
+			}
+			// 校验完整性：Content-Length 已知时核对字节数
+			if expected := resp.ContentLength; expected >= 0 {
+				var got int64
+				if info, statErr := os.Stat(part); statErr == nil {
+					got = info.Size()
+				}
+				want := expected
+				if resp.StatusCode == http.StatusPartialContent {
+					want = expected + offsetAtAttemptStart(offset, resp)
+				}
+				if want > 0 && got != want {
+					offset = got
+					lastErr = fmt.Errorf("大小不符：期望 %d，实际 %d", want, got)
+					continue
+				}
+			}
+			if info, statErr := os.Stat(part); statErr == nil && info.Size() == 0 {
+				lastErr = fmt.Errorf("下载内容为空")
+				os.Remove(part)
+				continue
+			}
+			if err := os.Rename(part, destination); err != nil {
+				return err
+			}
+			return nil
 		}
-		if info, statErr := os.Stat(part); statErr == nil && info.Size() == 0 {
-			lastErr = fmt.Errorf("下载内容为空")
-			os.Remove(part)
+		if !switchSource {
+			// 本候选已用尽重试次数：换下一个候选（gh-proxy 不可用时回退官方直连）
 			continue
 		}
-		if err := os.Rename(part, destination); err != nil {
-			return err
+		if ci == len(candidates)-1 {
+			// 最后一个候选也明确返回 404 / HTML 错误页：不存在就是不存在，不再包装成"重试耗尽"
+			return lastErr
 		}
-		return nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("无可用下载地址")
 	}
 	return fmt.Errorf("%w（已重试 %d 次，.part 保留待续传）", lastErr, maxAttempts)
 }
@@ -1722,7 +1980,9 @@ while IFS= read -r pkg; do
   # 下载优先级（实测结论）：
   # 1. "pkg:$FOREIGN_ARCH"（k8s 三件套加 =版本，语法 pkg:arch=ver）→ 强制目标架构
   # 2. 裸包名回退 → _all 架构无关包（bash-completion/debconf 等）只认裸名
-  # 落盘文件名末段核对：混入容器原生架构的 .deb 视为失败（跨架构场景绝不接受）
+  # 落盘文件名末段核对：只允许目标架构与 _all 架构无关包，其余架构即失败。
+  # 不能按"容器原生架构即失败"核对——同架构场景（arm64 容器收 arm64 包）全部包
+  # 都是容器架构，会把正确结果误判为混入（实测踩坑：76 个正确 arm64 包全被拒）。
   spec="$pkg"
   case "$pkg" in
     kubelet|kubeadm|kubectl) spec="$pkg:$FOREIGN_ARCH=$DEB_VER" ;;
@@ -1733,11 +1993,17 @@ while IFS= read -r pkg; do
     (cd /out/debs && apt-get download "$spec") || { echo "下载失败：$pkg" >&2; exit 1; }
   fi
 done < /tmp/offline-package-names
-echo ">>> 架构核对（出现容器原生架构即失败）"
-BAD=$(ls /out/debs/*.deb 2>/dev/null | grep -c "_$HOST_ARCH.deb" || true)
+echo ">>> 架构核对（只允许 $FOREIGN_ARCH 与 all，其余架构即失败）"
+BAD=0
+for f in /out/debs/*.deb; do
+  [ -e "$f" ] || continue
+  case "$f" in
+    *_"$FOREIGN_ARCH".deb|*_all.deb) ;;
+    *) echo "$f"; BAD=$((BAD+1)) ;;
+  esac
+done
 if [ "$BAD" != "0" ]; then
-  ls /out/debs/*_$HOST_ARCH.deb
-  echo "混入 $BAD 个 $HOST_ARCH 包，跨架构收集失败" >&2
+  echo "混入 $BAD 个非目标架构包（目标：$FOREIGN_ARCH），收集失败" >&2
   exit 1
 fi
 ls /out/debs/kubeadm_*.deb /out/debs/kubelet_*.deb /out/debs/kubectl_*.deb >/dev/null
@@ -1790,7 +2056,12 @@ PYVER=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 PYIMPL=$(python3 -c 'import sys; n=sys.implementation.name; print({"cpython":"cp","pypy":"pp"}.get(n, n[:2]))')
 ABI="${PYIMPL}${PYVER/./}"
 echo ">>> 跨架构 wheel 收集：容器 $(uname -m)，Python $PYVER ($PYIMPL)，ABI $ABI，目标 $PLAT_SUFFIX"
-python3 -m pip download ansible --only-binary=:all: \
+# ansible 与 pip/setuptools/wheel 同一条命令下载：统一依赖解析，避免 packaging
+# 等公共依赖出现多版本 wheel 并存。后三个是纯 Python wheel（py3-none-any），
+# 不受 --platform/--abi 限定影响，供控制机 venv 引导 pip 用——
+# Ubuntu/Debian 控制机默认无 ensurepip（python3-venv 未装），deploy.sh 用
+# python3 -m venv --without-pip 建环境后执行 pip wheel 里的 pip 完成引导。
+python3 -m pip download ansible pip setuptools wheel --only-binary=:all: \
   --platform "manylinux2014_$PLAT_SUFFIX" \
   --platform "manylinux_2_17_$PLAT_SUFFIX" \
   --platform "manylinux_2_28_$PLAT_SUFFIX" \
@@ -3344,9 +3615,11 @@ func printUploadDeployHints(bundlePath string) {
 	fmt.Fprintf(os.Stderr, "  1. 把三个文件（整合包、.sha256、k8s-offline-deploy.sh）放到客户控制机的同一目录（任意路径均可）\n")
 	fmt.Fprintf(os.Stderr, "     整合包内含两个单包及 sha256、playbook/（site.yml、plays/、group_vars/all.yml——版本已按本次离线包预填），脚本会自动解出使用\n")
 	fmt.Fprintf(os.Stderr, "  2. 第一次准备：在该目录执行 bash k8s-offline-deploy.sh（校验、解压、离线安装 Ansible、生成清单模板）\n")
-	fmt.Fprintf(os.Stderr, "  3. 编辑 inventory.ini（真实 IP/主机名，删除 CHANGE_ME）；group_vars/all.yml 版本已预填，按需调整网段\n")
-	fmt.Fprintf(os.Stderr, "  4. 正式部署：bash k8s-offline-deploy.sh --deploy（自动 ping 检查、语法检查、执行 playbook）\n")
-	fmt.Fprintf(os.Stderr, "     部署结束后在 master 上执行 kubectl get nodes -o wide 检查集群\n")
+	fmt.Fprintf(os.Stderr, "  3. 编辑 inventory.ini（真实 IP/主机名，删除 CHANGE_ME）；生产环境在 [k8s_cluster:vars] 设置普通 SSH 用户 ansible_user，无需开放 root 远程登录\n")
+	fmt.Fprintf(os.Stderr, "     group_vars/all.yml 版本已预填，按需调整网段\n")
+	fmt.Fprintf(os.Stderr, "  4. 正式部署：bash k8s-offline-deploy.sh --deploy（自动检查 SSH、root/sudo 提权、语法并执行 playbook）\n")
+	fmt.Fprintf(os.Stderr, "     节点 sudo 需要密码时：bash k8s-offline-deploy.sh --deploy --ask-become-pass\n")
+	fmt.Fprintf(os.Stderr, "     部署结束后在 master 上执行 kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide 检查集群（普通 sudo 用户在命令前加 sudo）\n")
 }
 
 func runDocker(args ...string) error {
@@ -4153,6 +4426,11 @@ func runCheckFlow(r *bufio.Reader) error {
 	lastState, err := loadGenerationState()
 	if err != nil {
 		return err
+	}
+	// 全新环境（从未生成清单）直接选 2 时 lastState 为 nil：
+	// 没有版本/架构/TSV 可依据，继续走只会在后面 nil 解引用 panic（实测踩坑）。
+	if lastState == nil || lastState.KubernetesVersion == "" {
+		return fmt.Errorf("未找到已生成的资源清单，请先选择 1 新获取资源（生成清单与镜像映射后才能检测/下载镜像）")
 	}
 	// 先确定架构再选加速源：UCloud 仅支持 AMD64，ARM64 下必须从菜单隐藏，
 	// 因此选源前就要知道本次下载的目标架构。
